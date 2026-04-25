@@ -1,0 +1,254 @@
+# go-sandbox
+
+[![Go Reference](https://pkg.go.dev/badge/github.com/ieshan/go-sandbox.svg)](https://pkg.go.dev/github.com/ieshan/go-sandbox)
+[![Go Report Card](https://goreportcard.com/badge/github.com/ieshan/go-sandbox)](https://goreportcard.com/report/github.com/ieshan/go-sandbox)
+
+A reusable Go package for filesystem sandboxing with strict root directory control and pluggable driver implementations.
+
+## Overview
+
+`go-sandbox` provides a unified interface for filesystem operations and command execution that guarantees all operations remain within a configured root directory. It prevents path traversal attacks, symlink escapes, and provides defense-in-depth for running untrusted code.
+
+## Features
+
+- **Root Directory Control**: All filesystem operations are strictly confined to the sandbox root
+- **Path Traversal Protection**: Blocks `../`, absolute paths, and complex escape patterns
+- **Symlink Security**: Resolves and validates symlink chains, prevents symlink escapes
+- **Shell Wrapper**: Restricted shell for command execution with path argument validation
+- **Pluggable Drivers**: Local filesystem and in-memory implementations
+- **Race Condition Safety**: TOCTOU (time-of-check-time-of-use) attack prevention
+- **Zero External Dependencies**: Pure Go implementation
+
+## Installation
+
+```bash
+go get github.com/ieshan/go-sandbox
+```
+
+## Quick Start
+
+### Local Filesystem Sandbox
+
+```go
+package main
+
+import (
+    "context"
+    "log"
+
+    "github.com/ieshan/go-sandbox"
+    "github.com/ieshan/go-sandbox/local"
+)
+
+func main() {
+    // Create sandbox with root directory
+    fs, err := local.New(local.Config{
+        RootDir: "/tmp/sandbox",
+    })
+    if err != nil {
+        log.Fatal(err)
+    }
+    defer fs.Close()
+
+    ctx := context.Background()
+
+    // Write file (created inside /tmp/sandbox)
+    err = fs.WriteFile(ctx, "hello.txt", []byte("Hello, World!"), 0644)
+    if err != nil {
+        log.Fatal(err)
+    }
+
+    // Read file
+    data, err := fs.ReadFile(ctx, "hello.txt")
+    if err != nil {
+        log.Fatal(err)
+    }
+    log.Println(string(data)) // Hello, World!
+
+    // Execute command (runs through restricted shell)
+    result, err := fs.Execute(ctx, sandbox.Command{
+        Args: []string{"cat", "hello.txt"},
+    })
+    if err != nil {
+        log.Fatal(err)
+    }
+    log.Println(string(result.Stdout)) // Hello, World!
+}
+```
+
+### In-Memory Sandbox (Testing)
+
+```go
+package main
+
+import (
+    "context"
+    "log"
+
+    "github.com/ieshan/go-sandbox"
+    "github.com/ieshan/go-sandbox/memory"
+)
+
+func main() {
+    // Create in-memory sandbox
+    fs, err := memory.New(memory.Config{})
+    if err != nil {
+        log.Fatal(err)
+    }
+    defer fs.Close()
+
+    ctx := context.Background()
+
+    // All operations in memory, no filesystem side effects
+    fs.WriteFile(ctx, "test.txt", []byte("test data"), 0644)
+    data, _ := fs.ReadFile(ctx, "test.txt")
+    log.Println(string(data))
+
+    // Note: Execute() is not supported in memory sandbox
+}
+```
+
+## Security Model
+
+### Filesystem Operations (Strong Guarantees)
+
+All filesystem operations are guaranteed to remain within the configured root directory:
+
+- **Path Traversal**: Blocks `../`, `..\`, and complex traversal patterns
+- **Absolute Paths**: Rejects absolute paths outside the root
+- **Symlinks**: Resolves and validates symlink chains, prevents escapes
+- **Race Conditions**: TOCTOU-safe path validation
+- **Edge Cases**: Handles null bytes, Unicode normalization, very long paths
+
+### Command Execution (Best-Effort)
+
+Commands execute through a restricted shell wrapper that provides defense-in-depth:
+
+- **Virtual Working Directory**: Tracks `cd`, `pwd` with sandbox-relative paths
+- **Path Validation**: Intercepts file commands (cat, ls, cp, mv, etc.) and validates arguments
+- **Blocked Operations**: Prevents `exec`, `eval`, `source`, and similar dangerous operations
+- **Environment Sanitization**: Minimal PATH, restricted HOME variable
+
+### Limitations
+
+**Without root privileges or containers, command execution provides best-effort protection:**
+
+- Compiled binaries can potentially access any path via direct syscalls
+- Network access is unrestricted
+- Resource limits (CPU, memory) are not enforced
+- Fork bombs are possible
+
+**For true process isolation**, use a container-based driver (coming soon) or run the sandbox as root with chroot/containers.
+
+## Drivers
+
+### Local Driver
+
+```go
+import "github.com/ieshan/go-sandbox/local"
+
+fs, err := local.New(local.Config{
+    RootDir:   "/path/to/sandbox",  // Required
+    ShellPath: "/bin/bash",         // Optional, auto-detected
+    Strict:    true,                 // Block unknown commands with paths
+})
+```
+
+### Memory Driver
+
+```go
+import "github.com/ieshan/go-sandbox/memory"
+
+fs, err := memory.New(memory.Config{
+    Root: "/",  // Virtual root (default: "/")
+})
+```
+
+## API Reference
+
+See [pkg.go.dev](https://pkg.go.dev/github.com/ieshan/go-sandbox) for complete API documentation.
+
+### Core Interfaces
+
+```go
+// FS defines filesystem operations
+type FS interface {
+    ReadFile(ctx context.Context, path string) ([]byte, error)
+    WriteFile(ctx context.Context, path string, data []byte, perm FileMode) error
+    Mkdir(ctx context.Context, path string, perm FileMode) error
+    MkdirAll(ctx context.Context, path string, perm FileMode) error
+    Remove(ctx context.Context, path string) error
+    RemoveAll(ctx context.Context, path string) error
+    Rename(ctx context.Context, oldpath, newpath string) error
+    Stat(ctx context.Context, path string) (FileInfo, error)
+    ReadDir(ctx context.Context, path string) ([]FileInfo, error)
+}
+
+// Sandbox adds command execution
+type Sandbox interface {
+    FS
+    Execute(ctx context.Context, cmd Command) (ExecResult, error)
+    Close() error
+}
+```
+
+### Error Handling
+
+All errors are of type `*sandbox.Error` with machine-readable codes:
+
+```go
+data, err := fs.ReadFile(ctx, "../etc/passwd")
+if err != nil {
+    if sandboxErr, ok := err.(*sandbox.Error); ok {
+        switch sandboxErr.Code {
+        case sandbox.ErrPathEscape:
+            // Path traversal attempt detected
+        case sandbox.ErrNotFound:
+            // File not found
+        case sandbox.ErrPermission:
+            // Permission denied
+        }
+    }
+}
+```
+
+## Testing
+
+Run tests with race detection:
+
+```bash
+go test -race ./...
+```
+
+Run with coverage:
+
+```bash
+go test -coverprofile=coverage.out ./...
+go tool cover -html=coverage.out
+```
+
+## Quality Standards
+
+- Go 1.21+
+- Race condition detection enabled
+- Comprehensive security tests
+- Shell wrapper integration tests
+- `golangci-lint` with security scanners
+
+## Contributing
+
+Contributions are welcome! Areas for contribution:
+
+- Additional drivers (container-based, remote, etc.)
+- Performance optimizations
+- Additional shell wrapper command coverage
+- Documentation improvements
+
+Please ensure:
+- Tests pass with `-race` flag
+- Code passes `golangci-lint`
+- Security tests cover new functionality
+
+## License
+
+MIT License - see LICENSE file for details.

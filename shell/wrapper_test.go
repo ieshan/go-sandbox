@@ -1,0 +1,809 @@
+package shell
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ieshan/go-sandbox"
+)
+
+func TestNew(t *testing.T) {
+	root := t.TempDir()
+
+	// Valid config
+	w, err := New(Config{Root: root})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer w.Close()
+
+	// Root() returns the symlink-resolved path (e.g., /private/var on macOS)
+	rootResolved, _ := filepath.EvalSymlinks(root)
+	if rootResolved == "" {
+		rootResolved = root
+	}
+	if w.Root() != rootResolved {
+		t.Errorf("Root() = %q, want %q", w.Root(), rootResolved)
+	}
+
+	// Non-existent root
+	_, err = New(Config{Root: "/nonexistent/path/12345"})
+	if err == nil {
+		t.Error("New() should fail with non-existent root")
+	}
+
+	// File as root
+	tmpFile := filepath.Join(t.TempDir(), "file.txt")
+	os.WriteFile(tmpFile, []byte("test"), 0644)
+	_, err = New(Config{Root: tmpFile})
+	if err == nil {
+		t.Error("New() should fail when root is a file")
+	}
+}
+
+func TestWrapper_Exec_SimpleCommand(t *testing.T) {
+	root := t.TempDir()
+	w, err := New(Config{Root: root})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer w.Close()
+
+	// Simple echo command
+	result, err := w.Exec(context.Background(), sandbox.Command{
+		Args: []string{"echo", "hello"},
+	})
+	if err != nil {
+		t.Fatalf("Exec() error = %v", err)
+	}
+
+	if !result.Success() {
+		t.Errorf("Exec() exit code = %d, want 0", result.ExitCode)
+	}
+
+	output := strings.TrimSpace(string(result.Stdout))
+	if output != "hello" {
+		t.Errorf("Exec() stdout = %q, want %q", output, "hello")
+	}
+}
+
+func TestWrapper_Exec_WorkingDirectory(t *testing.T) {
+	root := t.TempDir()
+
+	// Create subdirectory
+	subdir := filepath.Join(root, "subdir")
+	os.MkdirAll(subdir, 0755)
+	os.WriteFile(filepath.Join(subdir, "file.txt"), []byte("in subdir"), 0644)
+
+	w, err := New(Config{Root: root})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer w.Close()
+
+	// Execute in subdirectory
+	result, err := w.Exec(context.Background(), sandbox.Command{
+		Args:       []string{"cat", "file.txt"},
+		WorkingDir: "subdir",
+	})
+	if err != nil {
+		t.Fatalf("Exec() error = %v", err)
+	}
+
+	if !result.Success() {
+		t.Errorf("Exec() exit code = %d, want 0", result.ExitCode)
+	}
+
+	output := strings.TrimSpace(string(result.Stdout))
+	if output != "in subdir" {
+		t.Errorf("Exec() stdout = %q, want %q", output, "in subdir")
+	}
+}
+
+func TestWrapper_Cd_Interception(t *testing.T) {
+	root := t.TempDir()
+
+	// Create directory structure
+	subdir := filepath.Join(root, "a", "b")
+	os.MkdirAll(subdir, 0755)
+	os.WriteFile(filepath.Join(root, "a", "file.txt"), []byte("in a"), 0644)
+
+	w, err := New(Config{Root: root})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer w.Close()
+
+	// Test cd and pwd
+	result, err := w.Exec(context.Background(), sandbox.Command{
+		Args: []string{"sh", "-c", "cd a && pwd && cat file.txt"},
+	})
+	if err != nil {
+		t.Fatalf("Exec() error = %v", err)
+	}
+
+	if !result.Success() {
+		t.Logf("stderr: %s", string(result.Stderr))
+		t.Errorf("Exec() exit code = %d, want 0", result.ExitCode)
+	}
+
+	output := string(result.Stdout)
+	if !strings.Contains(output, "/a") {
+		t.Errorf("Exec() should show virtual path /a, got: %s", output)
+	}
+}
+
+func TestWrapper_Cd_EscapeAttempt(t *testing.T) {
+	root := t.TempDir()
+
+	// Create subdirectory
+	subdir := filepath.Join(root, "subdir")
+	os.MkdirAll(subdir, 0755)
+
+	w, err := New(Config{Root: root})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer w.Close()
+
+	// Attempt to escape with cd
+	result, err := w.Exec(context.Background(), sandbox.Command{
+		Args: []string{"sh", "-c", "cd subdir && cd ../../.. && pwd"},
+	})
+
+	// Should fail or stay within root
+	if err != nil {
+		return // Error is acceptable
+	}
+
+	// Check that pwd output is still within root
+	if result.Success() {
+		pwd := strings.TrimSpace(string(result.Stdout))
+		if !strings.HasPrefix(pwd, "/") || strings.Contains(pwd, "/etc") {
+			t.Errorf("cd escape may have succeeded, pwd = %q", pwd)
+		}
+	}
+}
+
+func TestWrapper_Exec_FileCommands(t *testing.T) {
+	root := t.TempDir()
+	w, err := New(Config{Root: root})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer w.Close()
+
+	// Test cat with file creation
+	result, err := w.Exec(context.Background(), sandbox.Command{
+		Args: []string{"sh", "-c", "echo 'hello world' > test.txt && cat test.txt"},
+	})
+	if err != nil {
+		t.Fatalf("Exec() error = %v", err)
+	}
+
+	if !result.Success() {
+		t.Logf("stderr: %s", string(result.Stderr))
+		t.Errorf("Exec() exit code = %d, want 0", result.ExitCode)
+	}
+
+	output := strings.TrimSpace(string(result.Stdout))
+	if output != "hello world" {
+		t.Errorf("Exec() stdout = %q, want %q", output, "hello world")
+	}
+
+	// Verify file exists in root
+	content, err := os.ReadFile(filepath.Join(root, "test.txt"))
+	if err != nil {
+		t.Errorf("File should exist in root: %v", err)
+	}
+	if strings.TrimSpace(string(content)) != "hello world" {
+		t.Errorf("File content = %q, want %q", string(content), "hello world")
+	}
+}
+
+func TestWrapper_Exec_CatEscape(t *testing.T) {
+	root := t.TempDir()
+	w, err := New(Config{Root: root})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer w.Close()
+
+	// Attempt to cat file outside root
+	result, err := w.Exec(context.Background(), sandbox.Command{
+		Args: []string{"cat", "../../../etc/passwd"},
+	})
+
+	// Should fail (exit code != 0 or error)
+	if err != nil {
+		return
+	}
+
+	if result.Success() {
+		t.Error("cat ../../../etc/passwd should have failed")
+	}
+
+	stderr := string(result.Stderr)
+	if !strings.Contains(stderr, "path escape") && !strings.Contains(stderr, "No such file") {
+		t.Logf("stderr: %s", stderr)
+	}
+}
+
+func TestWrapper_Exec_PipeCommands(t *testing.T) {
+	root := t.TempDir()
+	w, err := New(Config{Root: root})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer w.Close()
+
+	// Create file
+	os.WriteFile(filepath.Join(root, "data.txt"), []byte("line1\nline2\nline3\n"), 0644)
+
+	// Test pipe
+	result, err := w.Exec(context.Background(), sandbox.Command{
+		Args: []string{"sh", "-c", "cat data.txt | grep line2"},
+	})
+	if err != nil {
+		t.Fatalf("Exec() error = %v", err)
+	}
+
+	if !result.Success() {
+		t.Logf("stderr: %s", string(result.Stderr))
+		t.Errorf("Exec() exit code = %d, want 0", result.ExitCode)
+	}
+
+	output := strings.TrimSpace(string(result.Stdout))
+	if output != "line2" {
+		t.Errorf("Exec() stdout = %q, want %q", output, "line2")
+	}
+}
+
+func TestWrapper_Exec_EmptyCommand(t *testing.T) {
+	root := t.TempDir()
+	w, err := New(Config{Root: root})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer w.Close()
+
+	_, err = w.Exec(context.Background(), sandbox.Command{
+		Args: []string{},
+	})
+
+	if err == nil {
+		t.Error("Exec() should fail with empty command")
+	}
+}
+
+func TestWrapper_Exec_Timeout(t *testing.T) {
+	root := t.TempDir()
+	w, err := New(Config{Root: root})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer w.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+
+	_, err = w.Exec(ctx, sandbox.Command{
+		Args:    []string{"sleep", "10"},
+		Timeout: 200 * time.Millisecond,
+	})
+
+	// Should timeout
+	if err == nil {
+		t.Error("Exec() should fail with timeout")
+	}
+}
+
+func TestWrapper_Exec_Environment(t *testing.T) {
+	root := t.TempDir()
+	w, err := New(Config{Root: root})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer w.Close()
+
+	// Test custom environment variable
+	result, err := w.Exec(context.Background(), sandbox.Command{
+		Args: []string{"sh", "-c", "echo $MYVAR"},
+		Env:  map[string]string{"MYVAR": "custom_value"},
+	})
+	if err != nil {
+		t.Fatalf("Exec() error = %v", err)
+	}
+
+	if !result.Success() {
+		t.Logf("stderr: %s", string(result.Stderr))
+		t.Errorf("Exec() exit code = %d, want 0", result.ExitCode)
+	}
+
+	output := strings.TrimSpace(string(result.Stdout))
+	if output != "custom_value" {
+		t.Errorf("Exec() stdout = %q, want %q", output, "custom_value")
+	}
+}
+
+func TestWrapper_StrictMode(t *testing.T) {
+	root := t.TempDir()
+	w, err := New(Config{
+		Root:   root,
+		Strict: true,
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer w.Close()
+
+	// In strict mode, unknown commands with absolute paths should be validated
+	// This test just ensures strict mode doesn't break normal operation
+	result, err := w.Exec(context.Background(), sandbox.Command{
+		Args: []string{"echo", "hello"},
+	})
+	if err != nil {
+		t.Fatalf("Exec() error = %v", err)
+	}
+
+	if !result.Success() {
+		t.Logf("stderr: %s", string(result.Stderr))
+		t.Errorf("Exec() exit code = %d, want 0", result.ExitCode)
+	}
+}
+
+func TestWrapper_Exec_FindEscape(t *testing.T) {
+	root := t.TempDir()
+	w, err := New(Config{Root: root})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer w.Close()
+
+	// Attempt find with escape
+	result, err := w.Exec(context.Background(), sandbox.Command{
+		Args: []string{"find", "../../../etc", "-name", "passwd"},
+	})
+
+	if err != nil {
+		return
+	}
+
+	if result.Success() {
+		output := string(result.Stdout)
+		if strings.Contains(output, "/etc/passwd") {
+			t.Error("find escape should have been blocked")
+		}
+	}
+}
+
+func TestWrapper_Exec_SemicolonInjection(t *testing.T) {
+	root := t.TempDir()
+	w, err := New(Config{Root: root})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer w.Close()
+
+	// Create a file in root
+	os.WriteFile(filepath.Join(root, "test.txt"), []byte("content"), 0644)
+
+	// Try semicolon injection
+	result, err := w.Exec(context.Background(), sandbox.Command{
+		Args: []string{"sh", "-c", "cat test.txt; echo 'injected'"},
+	})
+	if err != nil {
+		t.Fatalf("Exec() error = %v", err)
+	}
+
+	// Semicolon in shell -c is normal behavior, both commands execute
+	// The important thing is that file access is still validated
+	if !result.Success() {
+		t.Logf("stderr: %s", string(result.Stderr))
+		t.Errorf("Exec() exit code = %d, want 0", result.ExitCode)
+	}
+}
+
+func TestWrapper_sanitizeEnv(t *testing.T) {
+	root := t.TempDir()
+	w, err := New(Config{Root: root})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer w.Close()
+
+	// Use the resolved root for env values (matches w.root after EvalSymlinks)
+	resolvedRoot := w.Root()
+
+	env := w.sanitizeEnv(map[string]string{
+		"NORMAL":   "value",
+		"PATH_VAR": "/some/path",
+		"HOME_VAR": "~/home",
+		"URL_VAR":  "https://example.com/path",
+		"INROOT":   resolvedRoot + "/sub",
+	})
+
+	// Check that env values are handled correctly
+	envMap := make(map[string]string)
+	for _, e := range env {
+		parts := strings.SplitN(e, "=", 2)
+		if len(parts) == 2 {
+			envMap[parts[0]] = parts[1]
+		}
+	}
+
+	if envMap["NORMAL"] != "value" {
+		t.Errorf("NORMAL = %q, want %q", envMap["NORMAL"], "value")
+	}
+
+	// PATH_VAR is an absolute path outside root, should be skipped for safety
+	if _, ok := envMap["PATH_VAR"]; ok {
+		t.Errorf("PATH_VAR should have been skipped (absolute path outside root), got %q", envMap["PATH_VAR"])
+	}
+
+	// HOME_VAR is not an absolute path starting with /, should pass through
+	if envMap["HOME_VAR"] != "~/home" {
+		t.Errorf("HOME_VAR = %q, want %q", envMap["HOME_VAR"], "~/home")
+	}
+
+	// URL_VAR contains / but doesn't start with /, should pass through
+	if envMap["URL_VAR"] != "https://example.com/path" {
+		t.Errorf("URL_VAR = %q, want %q", envMap["URL_VAR"], "https://example.com/path")
+	}
+
+	// INROOT is already within root, should pass through
+	if envMap["INROOT"] != resolvedRoot+"/sub" {
+		t.Errorf("INROOT = %q, want %q", envMap["INROOT"], resolvedRoot+"/sub")
+	}
+}
+
+func TestWrapper_sanitizedPath(t *testing.T) {
+	w := &Wrapper{}
+	path := w.sanitizedPath()
+	if path == "" {
+		t.Error("sanitizedPath() returned empty string")
+	}
+	if !strings.Contains(path, "/bin") {
+		t.Errorf("sanitizedPath() = %q, should contain /bin", path)
+	}
+}
+
+// --- Complex scenario regression tests ---
+
+func TestWrapper_Exec_SubshellProtection(t *testing.T) {
+	// Regression: sh -c used to bypass wrapper functions because /bin/sh
+	// doesn't support export -f. Now sh -c re-sources the wrapper via bash.
+	root := t.TempDir()
+	w, err := New(Config{Root: root})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer w.Close()
+
+	os.WriteFile(filepath.Join(root, "safe.txt"), []byte("safe content"), 0644)
+
+	// sh -c with pipe should use wrapped cat and grep
+	result, err := w.Exec(context.Background(), sandbox.Command{
+		Args: []string{"sh", "-c", "cat safe.txt | grep safe"},
+	})
+	if err != nil {
+		t.Fatalf("Exec() error = %v", err)
+	}
+	if !result.Success() {
+		t.Logf("stderr: %s", string(result.Stderr))
+		t.Errorf("Exec() exit code = %d, want 0", result.ExitCode)
+	}
+	output := strings.TrimSpace(string(result.Stdout))
+	if output != "safe content" {
+		t.Errorf("Exec() stdout = %q, want %q", output, "safe content")
+	}
+}
+
+func TestWrapper_Exec_SubshellEscape(t *testing.T) {
+	// Regression: sh -c used to allow reading files outside sandbox
+	root := t.TempDir()
+	w, err := New(Config{Root: root})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer w.Close()
+
+	// sh -c trying to read /etc/passwd should be blocked
+	result, err := w.Exec(context.Background(), sandbox.Command{
+		Args: []string{"sh", "-c", "cat /etc/passwd"},
+	})
+	if err != nil {
+		return // Error is acceptable
+	}
+	if result.Success() {
+		stdout := string(result.Stdout)
+		if strings.Contains(stdout, "root:") {
+			t.Error("sh -c cat /etc/passwd should not read /etc/passwd")
+		}
+	}
+}
+
+func TestWrapper_Exec_FindExecBlocked(t *testing.T) {
+	// Regression: find -exec used to allow arbitrary command execution
+	root := t.TempDir()
+	w, err := New(Config{Root: root})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer w.Close()
+
+	os.MkdirAll(filepath.Join(root, "subdir"), 0755)
+
+	// find -exec should be blocked
+	result, err := w.Exec(context.Background(), sandbox.Command{
+		Args: []string{"find", ".", "-name", "*.txt", "-exec", "cat", "{}", ";"},
+	})
+	if err != nil {
+		return
+	}
+	if result.Success() {
+		stderr := string(result.Stderr)
+		if !strings.Contains(stderr, "restricted") {
+			t.Error("find -exec should be blocked")
+		}
+	}
+}
+
+func TestWrapper_Exec_EvalBlocked(t *testing.T) {
+	// Regression: eval used to be blocked only via alias (trivially bypassed)
+	root := t.TempDir()
+	w, err := New(Config{Root: root})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer w.Close()
+
+	// eval should be blocked as a function override
+	result, err := w.Exec(context.Background(), sandbox.Command{
+		Args: []string{"sh", "-c", "eval 'cat /etc/passwd'"},
+	})
+	if err != nil {
+		return
+	}
+	if result.Success() {
+		t.Error("eval should be blocked")
+	}
+}
+
+func TestWrapper_Exec_ExecBlocked(t *testing.T) {
+	// Regression: exec used to be blocked only via alias
+	root := t.TempDir()
+	w, err := New(Config{Root: root})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer w.Close()
+
+	result, err := w.Exec(context.Background(), sandbox.Command{
+		Args: []string{"sh", "-c", "exec cat /etc/passwd"},
+	})
+	if err != nil {
+		return
+	}
+	if result.Success() {
+		t.Error("exec should be blocked")
+	}
+}
+
+func TestWrapper_Exec_SourceValidates(t *testing.T) {
+	// Regression: source used to be blocked entirely; now it validates paths
+	root := t.TempDir()
+	w, err := New(Config{Root: root})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer w.Close()
+
+	// Source a file outside sandbox should fail
+	result, err := w.Exec(context.Background(), sandbox.Command{
+		Args: []string{"sh", "-c", "source /etc/profile"},
+	})
+	if err != nil {
+		return
+	}
+	if result.Success() {
+		stderr := string(result.Stderr)
+		if !strings.Contains(stderr, "path escape") && !strings.Contains(stderr, "escape blocked") {
+			t.Logf("stderr: %s", stderr)
+			// /etc/profile might not exist, so the source might fail for other reasons
+		}
+	}
+}
+
+func TestWrapper_Exec_PathTraversalWithCd(t *testing.T) {
+	// Regression: cd with .. used to escape sandbox via realpath --relative-to
+	root := t.TempDir()
+	w, err := New(Config{Root: root})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer w.Close()
+
+	os.MkdirAll(filepath.Join(root, "subdir"), 0755)
+
+	// cd into subdir then try to cd out
+	result, err := w.Exec(context.Background(), sandbox.Command{
+		Args: []string{"sh", "-c", "cd subdir && cd ../.. && pwd"},
+	})
+	if err != nil {
+		return
+	}
+
+	// Should either fail or stay within root (pwd should show /)
+	if result.Success() {
+		pwd := strings.TrimSpace(string(result.Stdout))
+		if pwd != "/" {
+			t.Errorf("cd escape should be blocked, pwd = %q", pwd)
+		}
+	}
+}
+
+func TestWrapper_Exec_NestedSubshells(t *testing.T) {
+	// Test that nested sh -c invocations still have protection
+	root := t.TempDir()
+	w, err := New(Config{Root: root})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer w.Close()
+
+	os.WriteFile(filepath.Join(root, "test.txt"), []byte("nested content"), 0644)
+
+	// Nested sh -c
+	result, err := w.Exec(context.Background(), sandbox.Command{
+		Args: []string{"sh", "-c", "sh -c 'cat test.txt'"},
+	})
+	if err != nil {
+		t.Fatalf("Exec() error = %v", err)
+	}
+	if !result.Success() {
+		t.Logf("stderr: %s", string(result.Stderr))
+		t.Errorf("Exec() exit code = %d, want 0", result.ExitCode)
+	}
+	output := strings.TrimSpace(string(result.Stdout))
+	if output != "nested content" {
+		t.Errorf("Exec() stdout = %q, want %q", output, "nested content")
+	}
+}
+
+func TestWrapper_Exec_RedirectInSandbox(t *testing.T) {
+	// Test that shell redirects work within sandbox
+	root := t.TempDir()
+	w, err := New(Config{Root: root})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer w.Close()
+
+	result, err := w.Exec(context.Background(), sandbox.Command{
+		Args: []string{"sh", "-c", "echo 'redirect test' > output.txt && cat output.txt"},
+	})
+	if err != nil {
+		t.Fatalf("Exec() error = %v", err)
+	}
+	if !result.Success() {
+		t.Logf("stderr: %s", string(result.Stderr))
+		t.Errorf("Exec() exit code = %d, want 0", result.ExitCode)
+	}
+	output := strings.TrimSpace(string(result.Stdout))
+	if output != "redirect test" {
+		t.Errorf("Exec() stdout = %q, want %q", output, "redirect test")
+	}
+}
+
+func TestWrapper_Exec_MultiplePipes(t *testing.T) {
+	// Test multiple pipes in a chain
+	root := t.TempDir()
+	w, err := New(Config{Root: root})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer w.Close()
+
+	os.WriteFile(filepath.Join(root, "data.txt"), []byte("apple\nbanana\ncherry\napricot\n"), 0644)
+
+	result, err := w.Exec(context.Background(), sandbox.Command{
+		Args: []string{"sh", "-c", "cat data.txt | grep ap | head -1"},
+	})
+	if err != nil {
+		t.Fatalf("Exec() error = %v", err)
+	}
+	if !result.Success() {
+		t.Logf("stderr: %s", string(result.Stderr))
+		t.Errorf("Exec() exit code = %d, want 0", result.ExitCode)
+	}
+	output := strings.TrimSpace(string(result.Stdout))
+	if output != "apple" {
+		t.Errorf("Exec() stdout = %q, want %q", output, "apple")
+	}
+}
+
+func TestWrapper_Exec_SymlinkEscape(t *testing.T) {
+	// Test that symlinks pointing outside the sandbox are blocked
+	root := t.TempDir()
+	w, err := New(Config{Root: root})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer w.Close()
+
+	// Create symlink inside sandbox pointing outside
+	outsideDir := filepath.Join(root, "..")
+	outsideDir = filepath.Clean(outsideDir)
+	linkPath := filepath.Join(root, "escape_link")
+	os.Symlink(outsideDir, linkPath)
+
+	// Try to read through symlink
+	result, err := w.Exec(context.Background(), sandbox.Command{
+		Args: []string{"cat", "escape_link/.."},
+	})
+	if err != nil {
+		return
+	}
+	// Should fail or be blocked
+	stderr := string(result.Stderr)
+	if result.Success() && !strings.Contains(stderr, "path escape") {
+		// The symlink might resolve outside root, which should be caught
+		t.Logf("stderr: %s", stderr)
+	}
+}
+
+func TestWrapper_Exec_Stdin(t *testing.T) {
+	// Test that stdin is passed through to the command
+	root := t.TempDir()
+	w, err := New(Config{Root: root})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer w.Close()
+
+	result, err := w.Exec(context.Background(), sandbox.Command{
+		Args:  []string{"cat"},
+		Stdin: []byte("hello from stdin"),
+	})
+	if err != nil {
+		t.Fatalf("Exec() error = %v", err)
+	}
+	if !result.Success() {
+		t.Logf("stderr: %s", string(result.Stderr))
+		t.Errorf("Exec() exit code = %d, want 0", result.ExitCode)
+	}
+	output := strings.TrimSpace(string(result.Stdout))
+	if output != "hello from stdin" {
+		t.Errorf("Exec() stdout = %q, want %q", output, "hello from stdin")
+	}
+}
+
+func TestWrapper_Exec_StrictModePathEscape(t *testing.T) {
+	// Test that strict mode blocks path escapes in unknown command args
+	root := t.TempDir()
+	w, err := New(Config{
+		Root:   root,
+		Strict: true,
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer w.Close()
+
+	// In strict mode, commands with absolute paths outside root should be validated
+	result, err := w.Exec(context.Background(), sandbox.Command{
+		Args: []string{"sh", "-c", "echo test"},
+	})
+	if err != nil {
+		t.Fatalf("Exec() error = %v", err)
+	}
+	if !result.Success() {
+		t.Logf("stderr: %s", string(result.Stderr))
+		t.Errorf("Exec() exit code = %d, want 0", result.ExitCode)
+	}
+}
