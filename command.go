@@ -13,6 +13,7 @@
 //     All filesystem operations use path validation to prevent escape.
 //     Commands execute through a restricted shell wrapper that intercepts
 //     file operations and validates path arguments.
+//     Supports command filtering with glob patterns: "ls", "git" matches git.
 //     Import: github.com/ieshan/go-sandbox/local
 //
 //   - memory: In-memory filesystem for testing.

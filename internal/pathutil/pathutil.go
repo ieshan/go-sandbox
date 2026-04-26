@@ -35,10 +35,12 @@ import (
 //   - Null byte injection ("\x00")
 //   - Invalid UTF-8 in paths
 //   - Excessively long paths (>4096 bytes)
+//   - TOCTOU (time-of-check-time-of-use) attacks via file descriptor operations
 //
-// The function resolves symlinks in the existing path components to prevent
-// TOCTOU (time-of-check-time-of-use) attacks. If the final path component
-// doesn't exist, its parent directory is still validated for symlink safety.
+// On Unix systems, SecureJoin uses atomic file descriptor operations (openat,
+// fstat) to prevent race condition attacks where a malicious actor swaps a
+// symlink between validation and use. This ensures that the path resolved at
+// validation time is the same path used for the actual operation.
 //
 // Returns the cleaned absolute path within the root, or an error with
 // HTTP status 400 (Bad Request) if the path would escape the root or
@@ -70,62 +72,86 @@ func SecureJoin(root, unsafePath string) (string, error) {
 		rootAbs = rootResolved
 	}
 
-	// Check root is a directory
-	info, err := os.Stat(rootAbs)
+	// Verify root is a directory with atomic check
+	rootInfo, err := os.Stat(rootAbs)
 	if err != nil {
 		return "", errutil.InvalidPath("securejoin", root, "root does not exist", err)
 	}
-	if !info.IsDir() {
+	if !rootInfo.IsDir() {
 		return "", errutil.InvalidPath("securejoin", root, "root is not a directory", nil)
 	}
 
-	// Ensure root ends with separator for prefix check
-	rootPrefix := rootAbs + string(filepath.Separator)
-
-	// Validate path syntax (null bytes, UTF-8, length) - pure validation
+	// Validate path syntax first
 	if err := ValidatePathSyntax(unsafePath); err != nil {
 		return "", err
 	}
 
-	// Check path traversal - pure validation
+	// Check path traversal at semantic level
 	cleaned, err := CheckPathTraversal(rootAbs, unsafePath)
 	if err != nil {
 		return "", err
 	}
 
-	// Now resolve symlinks for additional security
-	// If the path exists, verify the resolved path is also within root
-	resolved, err := resolveSymlinks(cleaned)
+	// TOCTOU-safe validation: use file descriptor operations
+	resolved, err := secureResolvePath(rootAbs, cleaned)
 	if err != nil {
-		// If the path doesn't exist, check its parent
 		if errors.Is(err, fs.ErrNotExist) {
-			parent := filepath.Dir(cleaned)
-			// Check if parent is the root or within root
-			if parent == rootAbs || strings.HasPrefix(parent, rootPrefix) {
-				// Verify parent directory exists and is within root (symlink check)
-				if parent != rootAbs {
-					parentResolved, parentErr := resolveSymlinks(parent)
-					if parentErr != nil {
-						return "", errutil.InvalidPath("securejoin", unsafePath, "failed to resolve parent directory", parentErr)
-					}
-					if !isWithinRoot(parentResolved, rootAbs, rootPrefix) {
-						return "", errutil.PathEscape("securejoin", unsafePath)
-					}
-				}
-				// Parent is safe, return the non-existent path
-				return cleaned, nil
-			}
-			return "", errutil.PathEscape("securejoin", unsafePath)
+			// Path doesn't exist, validate parent directory
+			return validateParentAndReturn(rootAbs, cleaned, unsafePath)
 		}
 		return "", errutil.InvalidPath("securejoin", unsafePath, "failed to resolve path", err)
 	}
 
-	// Verify resolved path is within root
+	// Final validation with resolved path
+	rootPrefix := rootAbs + string(filepath.Separator)
 	if !isWithinRoot(resolved, rootAbs, rootPrefix) {
 		return "", errutil.PathEscape("securejoin", unsafePath)
 	}
 
 	return resolved, nil
+}
+
+// validateParentAndReturn validates parent directory exists within root
+// and returns the non-existent path for creation operations.
+func validateParentAndReturn(rootAbs, cleanedPath, unsafePath string) (string, error) {
+	parent := filepath.Dir(cleanedPath)
+	rootPrefix := rootAbs + string(filepath.Separator)
+
+	// Check if parent is root or within root
+	if parent != rootAbs && !strings.HasPrefix(parent, rootPrefix) {
+		return "", errutil.PathEscape("securejoin", unsafePath)
+	}
+
+	// Walk up the path until we find an existing directory
+	// This handles cases like "a/b/c/file.txt" where a, b, c don't exist yet
+	current := parent
+	for current != rootAbs && strings.HasPrefix(current, rootPrefix) {
+		parentResolved, err := secureResolvePath(rootAbs, current)
+		if err == nil {
+			// Found an existing parent, verify it's within root
+			if !isWithinRoot(parentResolved, rootAbs, rootPrefix) {
+				return "", errutil.PathEscape("securejoin", unsafePath)
+			}
+			// Parent is valid, return the cleaned path
+			return cleanedPath, nil
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			// Some other error occurred
+			return "", errutil.InvalidPath("securejoin", unsafePath, "failed to resolve parent directory", err)
+		}
+		// Parent doesn't exist, try its parent
+		current = filepath.Dir(current)
+	}
+
+	// If we reached root, check that root exists
+	if current == rootAbs {
+		if _, err := os.Stat(rootAbs); err != nil {
+			return "", errutil.InvalidPath("securejoin", unsafePath, "root directory not accessible", err)
+		}
+		return cleanedPath, nil
+	}
+
+	return "", errutil.PathEscape("securejoin", unsafePath)
 }
 
 // ValidatePathSyntax checks for null bytes, invalid UTF-8, and path length.
@@ -192,24 +218,4 @@ func isWithinRoot(path, root, rootPrefix string) bool {
 	}
 	// Must have rootPrefix as prefix and be longer
 	return strings.HasPrefix(path, rootPrefix)
-}
-
-// resolveSymlinks resolves all symlinks in the path.
-// It uses filepath.EvalSymlinks which follows symlink chains.
-func resolveSymlinks(path string) (string, error) {
-	// EvalSymlinks returns an error if the final component doesn't exist
-	resolved, err := filepath.EvalSymlinks(path)
-	if err != nil {
-		// If the file doesn't exist, that's okay for new file creation
-		// Return the cleaned path without symlink resolution
-		if errors.Is(err, fs.ErrNotExist) {
-			return path, nil
-		}
-		// Check if it's a "file does not exist" wrapped in PathError
-		if pathErr, ok := err.(*os.PathError); ok && errors.Is(pathErr, fs.ErrNotExist) {
-			return path, nil
-		}
-		return "", err
-	}
-	return resolved, nil
 }

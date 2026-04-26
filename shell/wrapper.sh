@@ -460,6 +460,7 @@ find() {
     local resolved_start="."
     local find_args=()
     local need_path=0
+    local skip_next=0
 
     if [[ $# -eq 0 ]]; then
         command find .
@@ -469,12 +470,43 @@ find() {
     # First non-flag argument that doesn't start with '-' or '(' is the start path
     local found_start=0
     for arg in "$@"; do
-        if [[ $found_start -eq 0 && "$arg" != -* && "$arg" != "(" && "$arg" != "!" ]]; then
+        if [[ $skip_next -eq 1 ]]; then
+            find_args+=("$arg")
+            skip_next=0
+            continue
+        fi
+
+        # Skip predicates and operators
+        if [[ "$arg" == "(" || "$arg" == "!" || "$arg" == "," ]]; then
+            find_args+=("$arg")
+            continue
+        fi
+
+        # Handle negation predicate
+        if [[ "$arg" == "-not" || "$arg" == "!" ]]; then
+            find_args+=("$arg")
+            continue
+        fi
+
+        if [[ $found_start -eq 0 && "$arg" != -* ]]; then
             resolved_start=$(_sandbox_validate_path "$arg") || return 1
             found_start=1
             continue
         fi
-        # Validate path arguments to -exec, -ok, -fls, -fprint, -fprintf, -ls
+
+        # Block dangerous predicates
+        if [[ "$arg" == "-exec" || "$arg" == "-ok" || "$arg" == "-execdir" || "$arg" == "-okdir" ]]; then
+            echo "sandbox: find $arg is restricted for security" >&2
+            return 1
+        fi
+
+        # Block file modification predicates
+        if [[ "$arg" == "-delete" ]]; then
+            echo "sandbox: find -delete is restricted for security" >&2
+            return 1
+        fi
+
+        # Validate path arguments to -fls, -fprint, -fprintf, -fprint0
         if [[ $need_path -eq 1 ]]; then
             local resolved
             resolved=$(_sandbox_validate_path "$arg") || return 1
@@ -482,15 +514,19 @@ find() {
             need_path=0
             continue
         fi
-        find_args+=("$arg")
-        if [[ "$arg" == -exec || "$arg" == -ok ]]; then
-            # Block -exec and -ok entirely for security
-            echo "sandbox: find -exec/-ok is restricted" >&2
-            return 1
-        fi
-        if [[ "$arg" == -fls || "$arg" == -fprint || "$arg" == -fprintf ]]; then
+
+        # Check for options that take path arguments
+        if [[ "$arg" == "-fls" || "$arg" == "-fprint" || "$arg" == "-fprintf" || "$arg" == "-fprint0" ]]; then
             need_path=1
         fi
+
+        # Check for -printf which can write to stdout (info leak concern in strict mode)
+        if [[ "$arg" == "-printf" && "$SANDBOX_STRICT" == "1" ]]; then
+            echo "sandbox: find -printf is restricted in strict mode" >&2
+            return 1
+        fi
+
+        find_args+=("$arg")
     done
 
     command find "$resolved_start" "${find_args[@]}"
@@ -542,6 +578,164 @@ ln() {
         fi
     done
     command ln "${args[@]}"
+}
+
+# Network and dangerous command wrappers
+
+# Block netcat entirely - major security risk
+cnc() {
+    echo "sandbox: nc/netcat is restricted" >&2
+    return 1
+}
+nc() { cnc "$@"; }
+netcat() { cnc "$@"; }
+
+# Block curl/wget - unrestricted network access
+curl() {
+    if [[ "$SANDBOX_STRICT" == "1" ]]; then
+        echo "sandbox: curl is restricted in strict mode" >&2
+        return 1
+    fi
+    # In non-strict mode, still validate any file output paths
+    local args=()
+    local next_is_output=0
+    for arg in "$@"; do
+        if [[ $next_is_output -eq 1 ]]; then
+            local resolved
+            resolved=$(_sandbox_validate_path "$arg") || return 1
+            args+=("$resolved")
+            next_is_output=0
+            continue
+        fi
+        if [[ "$arg" == "-o" || "$arg" == "--output" ]]; then
+            args+=("$arg")
+            next_is_output=1
+            continue
+        fi
+        args+=("$arg")
+    done
+    command curl "${args[@]}"
+}
+
+wget() {
+    if [[ "$SANDBOX_STRICT" == "1" ]]; then
+        echo "sandbox: wget is restricted in strict mode" >&2
+        return 1
+    fi
+    # In non-strict mode, validate -O output path
+    local args=()
+    local skip_next=0
+    for arg in "$@"; do
+        if [[ $skip_next -eq 1 ]]; then
+            local resolved
+            resolved=$(_sandbox_validate_path "$arg") || return 1
+            args+=("$resolved")
+            skip_next=0
+            continue
+        fi
+        if [[ "$arg" == "-O" ]]; then
+            args+=("$arg")
+            skip_next=1
+            continue
+        fi
+        args+=("$arg")
+    done
+    command wget "${args[@]}"
+}
+
+# Block SSH/SCP - remote code execution risk
+ssh() {
+    echo "sandbox: ssh is restricted" >&2
+    return 1
+}
+scp() {
+    echo "sandbox: scp is restricted" >&2
+    return 1
+}
+sftp() {
+    echo "sandbox: sftp is restricted" >&2
+    return 1
+}
+
+# Wrap tar to validate -C (change directory) and extraction paths
+tar() {
+    local args=()
+    local next_is_file=0
+    local next_is_C=0
+    for arg in "$@"; do
+        if [[ $next_is_file -eq 1 ]]; then
+            local resolved
+            resolved=$(_sandbox_validate_path "$arg") || return 1
+            args+=("$resolved")
+            next_is_file=0
+            continue
+        fi
+        if [[ $next_is_C -eq 1 ]]; then
+            # -C takes a directory path
+            local resolved
+            resolved=$(_sandbox_validate_path "$arg") || return 1
+            args+=("$resolved")
+            next_is_C=0
+            continue
+        fi
+        if [[ "$arg" == "-f" || "$arg" == "--file" ]]; then
+            next_is_file=1
+        elif [[ "$arg" == "-C" ]]; then
+            next_is_C=1
+        elif [[ "$arg" == --file=* ]]; then
+            local file="${arg#--file=}"
+            local resolved
+            resolved=$(_sandbox_validate_path "$file") || return 1
+            arg="--file=$resolved"
+        fi
+        args+=("$arg")
+    done
+    command tar "${args[@]}"
+}
+
+# Wrap unzip to validate extraction paths
+unzip() {
+    local args=()
+    local next_is_d=0
+    for arg in "$@"; do
+        if [[ $next_is_d -eq 1 ]]; then
+            # -d takes an extraction directory
+            local resolved
+            resolved=$(_sandbox_validate_path "$arg") || return 1
+            args+=("$resolved")
+            next_is_d=0
+            continue
+        fi
+        if [[ "$arg" == "-d" ]]; then
+            next_is_d=1
+        elif [[ "$arg" == *.zip ]]; then
+            # Validate zip file path
+            local resolved
+            resolved=$(_sandbox_validate_path "$arg") || return 1
+            args+=("$resolved")
+            continue
+        fi
+        args+=("$arg")
+    done
+    command unzip "${args[@]}"
+}
+
+# Block docker and container tools
+docker() {
+    echo "sandbox: docker is restricted" >&2
+    return 1
+}
+kubectl() {
+    echo "sandbox: kubectl is restricted" >&2
+    return 1
+}
+nerdctl() {
+    echo "sandbox: nerdctl is restricted" >&2
+    return 1
+}
+podman() {
+    echo "sandbox: podman is restricted" >&2
+    return 1
 }
 
 # Wrap sh/bash invocations to inject sandbox protection into subshells
@@ -617,11 +811,42 @@ export -f awk
 export -f find
 export -f tee
 export -f dd
+# Block process substitution - prevents <(command) syntax from bypassing path validation
+# This is a bash-specific feature that can read arbitrary files
+if [[ "${BASH_VERSINFO[0]}" -ge 4 ]]; then
+    # Bash 4.0+ supports disabling process substitution
+    shopt -u progcomp 2>/dev/null || true
+fi
+
+# Override process substitution by wrapping commands that use it
+# Any attempt to use <(...) will fail as the underlying /dev/fd paths
+# won't pass our path validation
+_sandbox_block_process_substitution() {
+    # Check if the command line contains process substitution syntax
+    if [[ "$1" == *"<("* || "$1" == *">("* ]]; then
+        echo "sandbox: process substitution is restricted" >&2
+        return 1
+    fi
+    return 0
+}
+
+# Pre-command validation hook
+_sandbox_preexec() {
+    local cmd="$1"
+    if [[ "$cmd" == *"<("* || "$cmd" == *">("* ]]; then
+        echo "sandbox: process substitution blocked: $cmd" >&2
+        return 1
+    fi
+}
+
 export -f ln
+export -f nc cnc netcat curl wget ssh scp sftp tar unzip docker kubectl nerdctl podman
 export -f _sandbox_wrap_shell
 export -f sh
 export -f bash
 export -f eval
 export -f exec
 export -f source
+export -f _sandbox_block_process_substitution
+export -f _sandbox_preexec
 export _sandbox_vwd

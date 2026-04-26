@@ -419,13 +419,16 @@ func TestWrapper_sanitizeEnv(t *testing.T) {
 	// Use the resolved root for env values (matches w.root after EvalSymlinks)
 	resolvedRoot := w.Root()
 
-	env := w.sanitizeEnv(map[string]string{
+	env, err := w.sanitizeEnv(map[string]string{
 		"NORMAL":   "value",
 		"PATH_VAR": "/some/path",
 		"HOME_VAR": "~/home",
 		"URL_VAR":  "https://example.com/path",
 		"INROOT":   resolvedRoot + "/sub",
 	})
+	if err != nil {
+		t.Fatalf("sanitizeEnv() error = %v", err)
+	}
 
 	// Check that env values are handled correctly
 	envMap := make(map[string]string)
@@ -842,21 +845,15 @@ func TestWrapper_isCommandAllowed(t *testing.T) {
 			want:            false,
 		},
 		{
-			name:            "prefix_match",
-			allowedCommands: []string{"git:"},
-			cmdName:         "git:status",
-			want:            true,
-		},
-		{
-			name:            "prefix_match_git_log",
-			allowedCommands: []string{"git:"},
-			cmdName:         "git:log",
-			want:            true,
-		},
-		{
-			name:            "prefix_no_colon_blocked",
-			allowedCommands: []string{"git:"},
+			name:            "glob_match",
+			allowedCommands: []string{"g*"},
 			cmdName:         "git",
+			want:            true,
+		},
+		{
+			name:            "glob_no_match",
+			allowedCommands: []string{"g*"},
+			cmdName:         "ls",
 			want:            false,
 		},
 		{
@@ -873,8 +870,8 @@ func TestWrapper_isCommandAllowed(t *testing.T) {
 		},
 		{
 			name:            "mixed_patterns",
-			allowedCommands: []string{"ls", "git:", "cat"},
-			cmdName:         "git:status",
+			allowedCommands: []string{"ls", "git", "cat"},
+			cmdName:         "git",
 			want:            true,
 		},
 	}
@@ -984,11 +981,36 @@ func TestWrapper_parseShellCommand(t *testing.T) {
 			cmdStr: "/bin/ls -la",
 			want:   []string{"ls"},
 		},
+		{
+			name:   "command_wrapper",
+			cmdStr: "command /bin/ls -la",
+			want:   []string{"ls"},
+		},
+		{
+			name:   "env_wrapper",
+			cmdStr: "env FOO=bar /bin/ls -la",
+			want:   []string{"ls"},
+		},
+		{
+			name:   "time_wrapper",
+			cmdStr: "time ls -la",
+			want:   []string{"ls"},
+		},
+		{
+			name:   "nohup_wrapper",
+			cmdStr: "nohup ls >/dev/null",
+			want:   []string{"ls"},
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := parseShellCommand(tt.cmdStr, 0)
+			// Create a minimal wrapper for testing parseShellCommand with proper defaults
+			w := &Wrapper{
+				maxCommandDepth: 20,
+				maxCommandCount: 100,
+			}
+			got, err := w.parseShellCommand(tt.cmdStr, 0, new(0))
 			if (err != nil) != tt.wantErr {
 				t.Errorf("parseShellCommand() error = %v, wantErr %v", err, tt.wantErr)
 				return
@@ -1074,13 +1096,12 @@ func TestWrapper_Exec_ShellCommandFiltering(t *testing.T) {
 	}
 }
 
-func TestWrapper_Exec_PrefixPattern(t *testing.T) {
+func TestWrapper_Exec_ShellWrapperBypassFiltering(t *testing.T) {
 	root := t.TempDir()
 
-	// Create wrapper with git: prefix pattern
 	w, err := New(Config{
 		Root:            root,
-		AllowedCommands: []string{"git:"},
+		AllowedCommands: []string{"echo", "ls", "sh", "bash"},
 	})
 	if err != nil {
 		t.Fatalf("New() error = %v", err)
@@ -1088,28 +1109,427 @@ func TestWrapper_Exec_PrefixPattern(t *testing.T) {
 	defer w.Close()
 
 	tests := []struct {
-		name    string
-		cmd     sandbox.Command
-		wantErr bool
+		name string
+		args []string
+	}{
+		{name: "command_wrapper", args: []string{"sh", "-c", "command rm -f test.txt"}},
+		{name: "env_wrapper", args: []string{"sh", "-c", "env FOO=1 rm -f test.txt"}},
+		{name: "time_wrapper", args: []string{"sh", "-c", "time rm -f test.txt"}},
+		{name: "nohup_wrapper", args: []string{"sh", "-c", "nohup rm -f test.txt"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := w.Exec(context.Background(), sandbox.Command{Args: tt.args})
+			if err == nil {
+				t.Fatalf("Exec() should block wrapped disallowed command: %v", tt.args)
+			}
+		})
+	}
+}
+
+func TestWrapper_Exec_InvalidGlobPatternFailsClosed(t *testing.T) {
+	root := t.TempDir()
+
+	// Invalid filepath.Match pattern should fail closed (block commands).
+	w, err := New(Config{
+		Root:            root,
+		AllowedCommands: []string{"["},
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer w.Close()
+
+	_, err = w.Exec(context.Background(), sandbox.Command{Args: []string{"ls"}})
+	if err == nil {
+		t.Fatal("Exec() should block commands when allowlist pattern is invalid")
+	}
+}
+
+// TestWrapper_sanitizeEnv_EscapeAttempts tests path escape attempts in env vars.
+func TestWrapper_sanitizeEnv_EscapeAttempts(t *testing.T) {
+	root := t.TempDir()
+	w, err := New(Config{Root: root})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer w.Close()
+
+	// Get resolved root for comparisons
+	resolvedRoot := w.Root()
+
+	tests := []struct {
+		name      string
+		envValue  string
+		wantSkip  bool // Should be skipped due to being outside root
+		wantError bool // Should cause error in Reject mode
 	}{
 		{
-			name:    "git_command_blocked",
-			cmd:     sandbox.Command{Args: []string{"git", "status"}},
-			wantErr: true,
+			name:     "simple_absolute_outside",
+			envValue: "/etc/passwd",
+			wantSkip: true,
 		},
 		{
-			name:    "other_command_blocked",
-			cmd:     sandbox.Command{Args: []string{"ls"}},
-			wantErr: true,
+			name:     "escape_via_dotdot",
+			envValue: filepath.Join(resolvedRoot, "../../../etc/passwd"),
+			wantSkip: true,
+		},
+		{
+			name:     "double_dotdot_escape",
+			envValue: filepath.Join(resolvedRoot, "sub/../../../etc"),
+			wantSkip: true,
+		},
+		{
+			name:     "path_with_null",
+			envValue: "/etc/passwd\x00.txt",
+			wantSkip: true,
+		},
+		{
+			name:     "path_with_invalid_utf8",
+			envValue: "/etc/\xff\xfe",
+			wantSkip: true,
+		},
+		{
+			name:     "url_not_path",
+			envValue: "https://example.com/path",
+			wantSkip: false, // Should pass through
+		},
+		{
+			name:     "semver_not_path",
+			envValue: "/v1.2.3",
+			wantSkip: false, // Should pass through
+		},
+		{
+			name:     "path_within_root",
+			envValue: filepath.Join(resolvedRoot, "subdir"),
+			wantSkip: false,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := w.Exec(context.Background(), tt.cmd)
-			if (err != nil) != tt.wantErr {
-				t.Errorf("Exec() error = %v, wantErr %v", err, tt.wantErr)
+			env, err := w.sanitizeEnv(map[string]string{
+				"TEST_VAR": tt.envValue,
+			})
+			if err != nil {
+				// Check if this is expected
+				if !tt.wantSkip && !tt.wantError {
+					t.Errorf("sanitizeEnv() unexpected error = %v", err)
+				}
+				return
+			}
+
+			envMap := make(map[string]string)
+			for _, e := range env {
+				parts := strings.SplitN(e, "=", 2)
+				if len(parts) == 2 {
+					envMap[parts[0]] = parts[1]
+				}
+			}
+
+			_, exists := envMap["TEST_VAR"]
+			if tt.wantSkip && exists {
+				t.Errorf("TEST_VAR should have been skipped, got %q", envMap["TEST_VAR"])
+			}
+			if !tt.wantSkip && !exists {
+				t.Errorf("TEST_VAR should exist in environment")
 			}
 		})
+	}
+}
+
+// TestWrapper_sanitizeEnv_ExternalPathReject tests ExternalPathReject action.
+func TestWrapper_sanitizeEnv_ExternalPathReject(t *testing.T) {
+	root := t.TempDir()
+	w, err := New(Config{
+		Root:               root,
+		ExternalPathAction: ExternalPathReject,
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer w.Close()
+
+	_, err = w.sanitizeEnv(map[string]string{
+		"BAD_PATH": "/etc/passwd",
+	})
+	if err == nil {
+		t.Error("sanitizeEnv should reject external paths in ExternalPathReject mode")
+	}
+}
+
+// TestWrapper_Exec_ProcessSubstitutionBlocked tests that <(command) is blocked.
+func TestWrapper_Exec_ProcessSubstitutionBlocked(t *testing.T) {
+	root := t.TempDir()
+	w, err := New(Config{Root: root})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer w.Close()
+
+	// Create a file to try to read
+	os.WriteFile(filepath.Join(root, "secret.txt"), []byte("secret"), 0644)
+
+	// Try to use process substitution to read it
+	result, err := w.Exec(context.Background(), sandbox.Command{
+		Args: []string{"sh", "-c", "cat <(cat secret.txt)"},
+	})
+
+	if err != nil {
+		// Error is expected - command was blocked
+		return
+	}
+
+	if result.Success() {
+		t.Error("Process substitution should be blocked")
+	}
+
+	stderr := string(result.Stderr)
+	if !strings.Contains(stderr, "process substitution") && !strings.Contains(stderr, "restricted") {
+		t.Errorf("Expected process substitution blocked message, got: %s", stderr)
+	}
+}
+
+// TestWrapper_Exec_ProcessSubstitutionInput tests >() output substitution blocking.
+func TestWrapper_Exec_ProcessSubstitutionInput(t *testing.T) {
+	root := t.TempDir()
+	w, err := New(Config{Root: root})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer w.Close()
+
+	// Try output process substitution
+	result, err := w.Exec(context.Background(), sandbox.Command{
+		Args: []string{"sh", "-c", "echo test > >(cat)"},
+	})
+
+	if err != nil {
+		return // Expected
+	}
+
+	if result.Success() {
+		t.Error("Output process substitution should be blocked")
+	}
+}
+
+// TestWrapper_containsProcessSubstitution tests the detection function.
+func TestWrapper_containsProcessSubstitution(t *testing.T) {
+	w := &Wrapper{}
+
+	tests := []struct {
+		name     string
+		args     []string
+		expected bool
+	}{
+		{
+			name:     "input_substitution",
+			args:     []string{"cat", "<(echo test)"},
+			expected: true,
+		},
+		{
+			name:     "output_substitution",
+			args:     []string{"echo", "test", ">(cat)"},
+			expected: true,
+		},
+		{
+			name:     "no_substitution",
+			args:     []string{"cat", "file.txt"},
+			expected: false,
+		},
+		{
+			name:     "parenthesis_in_string",
+			args:     []string{"echo", "(hello)"},
+			expected: false,
+		},
+		{
+			name:     "complex_substitution",
+			args:     []string{"diff", "<(cat file1)", "<(cat file2)"},
+			expected: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := w.containsProcessSubstitution(tt.args)
+			if got != tt.expected {
+				t.Errorf("containsProcessSubstitution() = %v, want %v", got, tt.expected)
+			}
+		})
+	}
+}
+
+// TestWrapper_Exec_NetworkCommands tests that network commands are blocked.
+func TestWrapper_Exec_NetworkCommands(t *testing.T) {
+	root := t.TempDir()
+	w, err := New(Config{
+		Root:   root,
+		Strict: true,
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer w.Close()
+
+	blockedCommands := [][]string{
+		{"nc", "-l", "8080"},
+		{"netcat", "-l", "8080"},
+		{"curl", "http://example.com"},
+		{"wget", "http://example.com"},
+		{"ssh", "user@host"},
+		{"scp", "file", "user@host:/path"},
+		{"docker", "ps"},
+		{"kubectl", "get", "pods"},
+	}
+
+	for _, cmd := range blockedCommands {
+		t.Run(cmd[0], func(t *testing.T) {
+			result, err := w.Exec(context.Background(), sandbox.Command{
+				Args: cmd,
+			})
+			if err != nil {
+				return // Error is expected
+			}
+			if result.Success() {
+				t.Errorf("Command %v should be blocked", cmd)
+			}
+		})
+	}
+}
+
+// TestWrapper_Exec_FindPredicates tests find dangerous predicates are blocked.
+func TestWrapper_Exec_FindPredicates(t *testing.T) {
+	root := t.TempDir()
+	w, err := New(Config{Root: root})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer w.Close()
+
+	blockedPredicates := [][]string{
+		{"find", ".", "-exec", "cat", "{}", ";"},
+		{"find", ".", "-execdir", "cat", "{}", ";"},
+		{"find", ".", "-ok", "rm", "{}", ";"},
+		{"find", ".", "-delete"},
+	}
+
+	for _, cmd := range blockedPredicates {
+		t.Run(cmd[2], func(t *testing.T) {
+			result, err := w.Exec(context.Background(), sandbox.Command{
+				Args: cmd,
+			})
+			if err != nil {
+				return
+			}
+			if result.Success() {
+				t.Errorf("find %s should be blocked", cmd[2])
+			}
+			stderr := string(result.Stderr)
+			if !strings.Contains(stderr, "restricted") {
+				t.Errorf("Expected 'restricted' in stderr, got: %s", stderr)
+			}
+		})
+	}
+}
+
+// TestWrapper_parseShellCommand_ANSICQuoting tests $'...' style quoting.
+func TestWrapper_parseShellCommand_ANSICQuoting(t *testing.T) {
+	w := &Wrapper{
+		maxCommandDepth: 20,
+		maxCommandCount: 100,
+	}
+
+	tests := []struct {
+		name     string
+		cmdStr   string
+		expected []string
+	}{
+		{
+			name:     "ansi_newline",
+			cmdStr:   "echo $'hello\\nworld'",
+			expected: []string{"echo"},
+		},
+		{
+			name:     "ansi_hex",
+			cmdStr:   "echo $'\\x41\\x42'",
+			expected: []string{"echo"},
+		},
+		{
+			name:     "ansi_escape",
+			cmdStr:   "echo $'line1\\nline2'",
+			expected: []string{"echo"},
+		},
+		{
+			name:     "ansi_with_semicolon",
+			cmdStr:   "echo $'a;b'",
+			expected: []string{"echo"}, // Semicolon inside ANSI quote is literal
+		},
+		{
+			name:     "complex_ansi",
+			cmdStr:   "echo $'hello' | cat",
+			expected: []string{"echo", "cat"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := w.parseShellCommand(tt.cmdStr, 0, new(0))
+			if err != nil {
+				t.Errorf("parseShellCommand() error = %v", err)
+				return
+			}
+			if len(got) != len(tt.expected) {
+				t.Errorf("parseShellCommand() = %v, want %v", got, tt.expected)
+				return
+			}
+			for i := range got {
+				if got[i] != tt.expected[i] {
+					t.Errorf("parseShellCommand()[%d] = %v, want %v", i, got[i], tt.expected[i])
+				}
+			}
+		})
+	}
+}
+
+// TestWrapper_parseShellCommand_DepthLimit tests depth limit enforcement.
+func TestWrapper_parseShellCommand_DepthLimit(t *testing.T) {
+	w := &Wrapper{
+		maxCommandDepth: 5,
+		maxCommandCount: 100,
+	}
+
+	// Build deeply nested command: echo $(echo $(echo ...))
+	var deepCmd strings.Builder
+	deepCmd.WriteString("echo ")
+	for i := 0; i < 10; i++ {
+		deepCmd.WriteString("$(echo ")
+	}
+	deepCmd.WriteString("test")
+	for i := 0; i < 10; i++ {
+		deepCmd.WriteString(")")
+	}
+
+	_, err := w.parseShellCommand(deepCmd.String(), 0, new(0))
+	if err == nil {
+		t.Error("parseShellCommand should fail with depth exceeded")
+	}
+	if !strings.Contains(err.Error(), "depth") {
+		t.Errorf("Error should mention depth: %v", err)
+	}
+}
+
+func TestWrapper_parseShellCommand_CommandCountLimit(t *testing.T) {
+	w := &Wrapper{
+		maxCommandDepth: 20,
+		maxCommandCount: 2,
+	}
+
+	_, err := w.parseShellCommand("echo one; echo two; echo three", 0, new(0))
+	if err == nil {
+		t.Fatal("parseShellCommand should fail when command count limit is exceeded")
+	}
+	if !strings.Contains(err.Error(), "command count") {
+		t.Errorf("error should mention command count: %v", err)
 	}
 }

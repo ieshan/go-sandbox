@@ -3,10 +3,8 @@
 package memory
 
 import (
-	"bytes"
 	"cmp"
 	"context"
-	"fmt"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -539,42 +537,4 @@ func (fs *MemoryFS) Close() error {
 	fs.closed = true
 	fs.nodes = nil
 	return nil
-}
-
-// dump returns a string representation of the filesystem for debugging purposes.
-// The output shows the directory tree structure with file sizes.
-//
-// Example output:
-//
-//	/
-//	  dir1/
-//	  file1.txt (12 bytes)
-//	  file2.txt (0 bytes)
-//
-// This method is not part of the public API and is intended for internal
-// debugging and testing only.
-func (fs *MemoryFS) dump() string {
-	fs.mu.RLock()
-	defer fs.mu.RUnlock()
-
-	var buf bytes.Buffer
-	var dumpNode func(path string, node *memNode, prefix string)
-	dumpNode = func(path string, node *memNode, prefix string) {
-		if node.isDir {
-			fmt.Fprintf(&buf, "%s%s/\n", prefix, node.name)
-			for name, child := range node.children {
-				childPath := filepath.Join(path, name)
-				dumpNode(childPath, child, prefix+"  ")
-			}
-		} else {
-			fmt.Fprintf(&buf, "%s%s (%d bytes)\n", prefix, node.name, len(node.content))
-		}
-	}
-
-	rootNode := fs.nodes[fs.root]
-	if rootNode != nil {
-		dumpNode(fs.root, rootNode, "")
-	}
-
-	return buf.String()
 }

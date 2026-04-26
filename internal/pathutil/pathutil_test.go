@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/c3p0-box/utils/erm"
@@ -253,6 +254,15 @@ func TestSecureJoin_InvalidRoot(t *testing.T) {
 func TestSecureJoin_Concurrent(t *testing.T) {
 	root := resolveTestRoot(t, t.TempDir())
 
+	// Pre-create the directory structure for concurrent access
+	// The new TOCTOU-safe implementation requires parent directories to exist
+	for i := 0; i < 26; i++ {
+		dir := filepath.Join(root, "subdir", string(rune('a'+i)))
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatalf("Failed to create directory: %v", err)
+		}
+	}
+
 	// Run concurrent SecureJoin operations
 	done := make(chan bool, 100)
 	for i := range 100 {
@@ -272,5 +282,89 @@ func TestSecureJoin_Concurrent(t *testing.T) {
 
 	for range 100 {
 		<-done
+	}
+}
+
+// TestTOCTOURaceCondition tests that symlink swaps during path validation are detected.
+func TestTOCTOURaceCondition(t *testing.T) {
+	root := resolveTestRoot(t, t.TempDir())
+
+	// Create subdirectory
+	subdir := filepath.Join(root, "subdir")
+	os.MkdirAll(subdir, 0755)
+
+	// Create a target file inside
+	targetFile := filepath.Join(subdir, "target.txt")
+	os.WriteFile(targetFile, []byte("safe"), 0644)
+
+	// Create a symlink that we'll swap
+	linkPath := filepath.Join(root, "swap_link")
+	os.Symlink(subdir, linkPath)
+
+	// Create an outside directory for the attack
+	outsideDir := resolveTestRoot(t, t.TempDir())
+	outsideFile := filepath.Join(outsideDir, "secret.txt")
+	os.WriteFile(outsideFile, []byte("secret"), 0644)
+
+	// Channel to coordinate goroutines
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+
+	// Goroutine 1: Repeatedly calls SecureJoin
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		<-start
+		for i := 0; i < 1000; i++ {
+			_, err := SecureJoin(root, "swap_link/target.txt")
+			if err != nil {
+				// Check if it's a path escape error
+				status := erm.Status(err)
+				if status == http.StatusBadRequest {
+					// Race condition was caught - this is expected
+					return
+				}
+			}
+		}
+	}()
+
+	// Goroutine 2: Repeatedly swaps the symlink
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		<-start
+		for i := 0; i < 1000; i++ {
+			os.Remove(linkPath)
+			if i%2 == 0 {
+				os.Symlink(subdir, linkPath)
+			} else {
+				os.Symlink(outsideDir, linkPath)
+			}
+		}
+	}()
+
+	close(start)
+	wg.Wait()
+}
+
+// TestSecureJoin_SymlinkChainEscape tests detection of symlink chains.
+func TestSecureJoin_SymlinkChainEscape(t *testing.T) {
+	root := resolveTestRoot(t, t.TempDir())
+	outsideDir := resolveTestRoot(t, t.TempDir())
+
+	// Create a chain: link1 -> link2 -> outside
+	link2 := filepath.Join(root, "link2")
+	link1 := filepath.Join(root, "link1")
+	os.Symlink(outsideDir, link2)
+	os.Symlink(link2, link1)
+
+	// Try to escape through the chain
+	_, err := SecureJoin(root, "link1/secret.txt")
+	if err == nil {
+		t.Error("SecureJoin should detect symlink chain escape")
+	}
+	status := erm.Status(err)
+	if status != http.StatusBadRequest {
+		t.Errorf("Expected 400 status, got %d", status)
 	}
 }

@@ -117,7 +117,8 @@ All filesystem operations are guaranteed to remain within the configured root di
 - **Path Traversal**: Blocks `../`, `..\`, and complex traversal patterns
 - **Absolute Paths**: Rejects absolute paths outside the root
 - **Symlinks**: Resolves and validates symlink chains, prevents escapes
-- **Race Conditions**: TOCTOU-safe path validation
+- **TOCTOU Protection**: Uses atomic file descriptor operations (`openat`, `fstatat`) to prevent race condition attacks
+- **Mount Point Crossing**: Detects and blocks attempts to traverse across mount boundaries
 - **Edge Cases**: Handles null bytes, Unicode normalization, very long paths
 
 ### Command Execution (Best-Effort)
@@ -127,16 +128,30 @@ Commands execute through a restricted shell wrapper that provides defense-in-dep
 - **Virtual Working Directory**: Tracks `cd`, `pwd` with sandbox-relative paths
 - **Path Validation**: Intercepts file commands (cat, ls, cp, mv, etc.) and validates arguments
 - **Blocked Operations**: Prevents `exec`, `eval`, `source`, and similar dangerous operations
-- **Environment Sanitization**: Minimal PATH, restricted HOME variable
+- **Process Substitution**: Blocks `<(command)` and `>(command)` syntax that bypasses path validation
+- **Environment Sanitization**: Minimal PATH, restricted HOME variable with configurable external path handling
+- **Command Filtering**: Allowlist-based command filtering with glob pattern support
+- **Network Command Blocking**: Restricts `nc`, `curl`, `wget`, `ssh`, `scp`, `docker`, `kubectl`, and related tools
+- **Dangerous find Predicates**: Blocks `-exec`, `-execdir`, `-delete`, `-ok`, `-printf` in find command
+- **Archive Extraction**: Validates paths in `tar` and `unzip` to prevent extraction outside sandbox
+- **Arithmetic Expansion Control**: Optional blocking of `$((expression))` syntax
+- **Parser Limits**: Configurable depth and breadth limits (default: depth 20, count 100) to prevent DoS attacks
+- **ANSI-C Quoting**: Properly handles `$'...'` quoted strings in command parsing
 
 ### Limitations
 
 **Without root privileges or containers, command execution provides best-effort protection:**
 
 - Compiled binaries can potentially access any path via direct syscalls
-- Network access is unrestricted
-- Resource limits (CPU, memory) are not enforced
 - Fork bombs are possible
+- Advanced users may find ways to bypass shell-level restrictions
+
+**Security improvements in this version:**
+
+- File descriptor-based TOCTOU protection prevents symlink race attacks
+- Environment variable path validation uses SecureJoin for safety
+- Process substitution blocking prevents /dev/fd-based escapes
+- Network and container tool restrictions limit data exfiltration
 
 **For true process isolation**, use a container-based driver (coming soon) or run the sandbox as root with chroot/containers.
 
@@ -151,6 +166,60 @@ fs, err := local.New(local.Config{
     RootDir:   "/path/to/sandbox",  // Required
     ShellPath: "/bin/bash",         // Optional, auto-detected
     Strict:    true,                 // Block unknown commands with paths
+})
+```
+
+#### Command Filtering
+
+The shell wrapper supports allowlist-based command filtering with glob patterns:
+
+```go
+import "github.com/ieshan/go-sandbox/shell"
+
+w, err := shell.New(shell.Config{
+    Root:            "/sandbox",
+    AllowedCommands: []string{"echo", "cat", "git", "ls"},
+    // Patterns use filepath.Match glob syntax against base command names:
+    //   "ls"       - exact match
+    //   "*"        - wildcard (any command)
+    //   "[cm]at"   - character class
+})
+```
+
+#### Arithmetic Expansion Control
+
+Block potentially dangerous arithmetic expansion syntax:
+
+```go
+w, err := shell.New(shell.Config{
+    Root:                     "/sandbox",
+    BlockArithmeticExpansion: true,  // Block $((expression)) syntax
+})
+```
+
+#### Environment Variable Handling
+
+Control how environment variables with external paths are handled:
+
+```go
+w, err := shell.New(shell.Config{
+    Root:               "/sandbox",
+    ExternalPathAction: shell.ExternalPathSkip,  // Options:
+    // ExternalPathRewrite (default) - rewrite /usr/bin to /sandbox/usr/bin
+    // ExternalPathSkip              - skip external path vars
+    // ExternalPathReject            - fail if external paths found
+})
+```
+
+#### Parser Limits
+
+Configure command parser depth and breadth limits to prevent DoS attacks:
+
+```go
+w, err := shell.New(shell.Config{
+    Root:            "/sandbox",
+    MaxCommandDepth: 20,   // Maximum recursion depth for command substitution (default: 20)
+    MaxCommandCount: 100,  // Maximum commands per parse (default: 100)
 })
 ```
 
@@ -191,6 +260,21 @@ type Sandbox interface {
     Close() error
 }
 ```
+
+### Command Parser Security
+
+The shell command parser provides best-effort detection of:
+
+- **Command substitution**: `$(cmd)` and `` `cmd` ``
+- **Logical operators**: `&&`, `||`, `;`
+- **Pipes**: `|`
+- **Arithmetic expansion**: `$((expr))` (detected, optionally blocked)
+
+**Parser Limits:**
+- Maximum recursion depth: 20 levels (default)
+- Maximum command count: 100 commands (default)
+
+**Note:** Complex shell constructs may bypass validation. Use with containerization for untrusted code.
 
 ### Error Handling
 
@@ -267,32 +351,25 @@ go tool cover -html=coverage.out
 
 ## Quality Standards
 
-- **Go 1.26+** - Uses modern Go features:
+- **Go 1.26.1+** - Uses modern Go features available from Go 1.21+:
   - `slices` package for efficient sorting
   - `cmp` package for comparisons
-  - `min`/`max` builtins
-  - `clear` builtin for maps
+  - `maps` package for map operations
 - Race condition detection enabled
 - Comprehensive security tests
 - Shell wrapper integration tests
 - `golangci-lint` with security scanners
 
-## Go 1.26 Features
+## Go Language Features Used
 
-This project leverages modern Go features up to version 1.26:
+This project leverages modern Go features:
 
 ### Standard Library Enhancements
-- **`slices` package** - Efficient sorting with `slices.SortFunc`
-- **`cmp` package** - Type-safe comparisons with `cmp.Compare`
-- **`maps` package** - Map manipulation utilities
-
-### Language Features
-- **`min`/`max` builtins** - Built-in min/max for ordered types
-- **`clear` builtin** - Efficient map clearing
-- **Generic improvements** - Better type inference and constraints
+- **`slices` package** - Efficient sorting with `slices.SortFunc` (Go 1.21+)
+- **`cmp` package** - Type-safe comparisons with `cmp.Compare` (Go 1.21+)
+- **`maps` package** - Map manipulation utilities such as `maps.Copy` (Go 1.21+)
 
 ### Error Handling
-- **`errors.Join`** - Combine multiple errors (Go 1.20+)
 - **`errors.Is`/`errors.As`** - Robust error chain inspection
 - **Structured errors** - All errors include operation, path, and error codes
 

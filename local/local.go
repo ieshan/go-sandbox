@@ -37,7 +37,11 @@ type Config struct {
 
 	// AllowedCommands is a list of allowed command patterns for command execution.
 	// Empty/nil means allow all commands (wildcard default).
-	// Supports exact match (e.g., "ls") or prefix match (e.g., "git:" matches "git status", "git log").
+	// Patterns use filepath.Match glob syntax and are matched against resolved
+	// command names (including inner commands for sh/bash -c). Supports:
+	//   - Exact match: "ls" matches "ls"
+	//   - Wildcard: "*" matches any command
+	//   - Character classes: "[cm]at" matches "cat", "mat"
 	AllowedCommands []string
 }
 
