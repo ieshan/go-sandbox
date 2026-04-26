@@ -1,30 +1,64 @@
 // Package pathutil provides path validation utilities for sandbox implementations.
+// It offers functions for secure path joining, symlink resolution, and path
+// sanitization to prevent path traversal attacks.
+//
+// All functions in this package validate that paths remain within the sandbox
+// root and reject attempts to escape via "..", absolute paths, or symlinks.
+//
+// Example usage:
+//
+//	securePath, err := pathutil.SecureJoin("/tmp/sandbox", "subdir/file.txt")
+//	if err != nil {
+//	    // Path escape detected
+//	}
 package pathutil
 
 import (
-	"fmt"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 	"unicode/utf8"
 
-	"github.com/ieshan/go-sandbox"
+	"github.com/ieshan/go-sandbox/internal/errutil"
 )
 
-// SecureJoin resolves a path relative to root and ensures it cannot escape.
-// It handles:
-//   - Path traversal (../, ..\)
-//   - Absolute paths from root
-//   - Symlink resolution
-//   - Null byte injection
-//   - Very long paths
+// SecureJoin safely joins a potentially untrusted path to a root directory.
+// It validates that the resulting path cannot escape the root directory through
+// path traversal, symlinks, or other techniques.
 //
-// Returns the cleaned absolute path or an error if path escape is detected.
+// SecureJoin handles the following security concerns:
+//   - Path traversal attempts ("../", "..\\", ".." components)
+//   - Absolute paths that escape the root
+//   - Symlink chains that resolve outside the root
+//   - Null byte injection ("\x00")
+//   - Invalid UTF-8 in paths
+//   - Excessively long paths (>4096 bytes)
+//
+// The function resolves symlinks in the existing path components to prevent
+// TOCTOU (time-of-check-time-of-use) attacks. If the final path component
+// doesn't exist, its parent directory is still validated for symlink safety.
+//
+// Returns the cleaned absolute path within the root, or an error with code
+// ErrPathEscape if the path would escape the root, or ErrInvalidPath for
+// other validation failures.
+//
+// Example:
+//
+//	// Valid path - returns "/tmp/sandbox/subdir/file.txt"
+//	path, err := SecureJoin("/tmp/sandbox", "subdir/file.txt")
+//
+//	// Path traversal - returns error with code ErrPathEscape
+//	path, err := SecureJoin("/tmp/sandbox", "../../../etc/passwd")
+//
+//	// Symlink escape - returns error if symlink points outside root
+//	path, err := SecureJoin("/tmp/sandbox", "symlink-to-outside/file.txt")
 func SecureJoin(root, unsafePath string) (string, error) {
 	// Validate root exists and is absolute
 	rootAbs, err := filepath.Abs(root)
 	if err != nil {
-		return "", sandbox.NewError(sandbox.ErrInvalidPath, "securejoin", root, "failed to resolve root", err)
+		return "", errutil.InvalidPath("securejoin", root, "failed to resolve root", err)
 	}
 
 	rootAbs = filepath.Clean(rootAbs)
@@ -39,37 +73,96 @@ func SecureJoin(root, unsafePath string) (string, error) {
 	// Check root is a directory
 	info, err := os.Stat(rootAbs)
 	if err != nil {
-		return "", sandbox.NewError(sandbox.ErrInvalidPath, "securejoin", root, "root does not exist", err)
+		return "", errutil.InvalidPath("securejoin", root, "root does not exist", err)
 	}
 	if !info.IsDir() {
-		return "", sandbox.NewError(sandbox.ErrInvalidPath, "securejoin", root, "root is not a directory", nil)
+		return "", errutil.InvalidPath("securejoin", root, "root is not a directory", nil)
 	}
 
 	// Ensure root ends with separator for prefix check
 	rootPrefix := rootAbs + string(filepath.Separator)
 
+	// Validate path syntax (null bytes, UTF-8, length) - pure validation
+	if err := ValidatePathSyntax(unsafePath); err != nil {
+		return "", err
+	}
+
+	// Check path traversal - pure validation
+	cleaned, err := CheckPathTraversal(rootAbs, unsafePath)
+	if err != nil {
+		return "", err
+	}
+
+	// Now resolve symlinks for additional security
+	// If the path exists, verify the resolved path is also within root
+	resolved, err := resolveSymlinks(cleaned)
+	if err != nil {
+		// If the path doesn't exist, check its parent
+		if errors.Is(err, fs.ErrNotExist) {
+			parent := filepath.Dir(cleaned)
+			// Check if parent is the root or within root
+			if parent == rootAbs || strings.HasPrefix(parent, rootPrefix) {
+				// Verify parent directory exists and is within root (symlink check)
+				if parent != rootAbs {
+					parentResolved, parentErr := resolveSymlinks(parent)
+					if parentErr != nil {
+						return "", errutil.InvalidPath("securejoin", unsafePath, "failed to resolve parent directory", parentErr)
+					}
+					if !isWithinRoot(parentResolved, rootAbs, rootPrefix) {
+						return "", errutil.PathEscape("securejoin", unsafePath)
+					}
+				}
+				// Parent is safe, return the non-existent path
+				return cleaned, nil
+			}
+			return "", errutil.PathEscape("securejoin", unsafePath)
+		}
+		return "", errutil.InvalidPath("securejoin", unsafePath, "failed to resolve path", err)
+	}
+
+	// Verify resolved path is within root
+	if !isWithinRoot(resolved, rootAbs, rootPrefix) {
+		return "", errutil.PathEscape("securejoin", unsafePath)
+	}
+
+	return resolved, nil
+}
+
+// ValidatePathSyntax checks for null bytes, invalid UTF-8, and path length.
+// Returns an error with appropriate code if any check fails.
+// This is a pure function that doesn't access the filesystem.
+func ValidatePathSyntax(path string) error {
 	// Check for null bytes
-	if strings.Contains(unsafePath, "\x00") {
-		return "", sandbox.NewError(sandbox.ErrInvalidPath, "securejoin", unsafePath, "null byte in path", nil)
+	if strings.Contains(path, "\x00") {
+		return errutil.InvalidPath("validate", path, "null byte in path", nil)
 	}
 
 	// Check for invalid UTF-8
-	if !utf8.ValidString(unsafePath) {
-		return "", sandbox.NewError(sandbox.ErrInvalidPath, "securejoin", unsafePath, "invalid UTF-8 in path", nil)
+	if !utf8.ValidString(path) {
+		return errutil.InvalidPath("validate", path, "invalid UTF-8 in path", nil)
 	}
 
 	// Check path length (prevent very long paths)
 	const maxPathLen = 4096
-	if len(unsafePath) > maxPathLen {
-		return "", sandbox.NewError(sandbox.ErrInvalidPath, "securejoin", unsafePath, "path too long", nil)
+	if len(path) > maxPathLen {
+		return errutil.InvalidPath("validate", path, "path too long", nil)
 	}
 
+	return nil
+}
+
+// CheckPathTraversal validates that a path does not escape the given root
+// through ".." components or absolute path manipulation.
+// The root must be an absolute, cleaned path.
+// This is a pure function that doesn't access the filesystem.
+func CheckPathTraversal(root, unsafePath string) (string, error) {
 	// Normalize backslashes to forward slashes for consistency on Unix
-	// On Windows, filepath.Clean will handle both
 	normalizedPath := unsafePath
 	if filepath.Separator == '/' {
 		normalizedPath = strings.ReplaceAll(normalizedPath, "\\", "/")
 	}
+
+	rootPrefix := root + string(filepath.Separator)
 
 	var cleaned string
 
@@ -79,49 +172,16 @@ func SecureJoin(root, unsafePath string) (string, error) {
 		cleaned = filepath.Clean(normalizedPath)
 	} else {
 		// Join with root using intermediate "." to prevent leading .. from escaping
-		// This ensures even "../../../etc/passwd" starts from root
-		joined := filepath.Join(rootAbs, ".", normalizedPath)
+		joined := filepath.Join(root, ".", normalizedPath)
 		cleaned = filepath.Clean(joined)
 	}
 
-	// First check: cleaned path must start with root prefix (or equal root)
-	if !isWithinRoot(cleaned, rootAbs, rootPrefix) {
-		return "", sandbox.NewError(sandbox.ErrPathEscape, "securejoin", unsafePath, "path outside root", nil)
+	// Check: cleaned path must start with root prefix (or equal root)
+	if !isWithinRoot(cleaned, root, rootPrefix) {
+		return "", errutil.PathEscape("validate", unsafePath)
 	}
 
-	// Now resolve symlinks for additional security
-	// If the path exists, verify the resolved path is also within root
-	resolved, err := resolveSymlinks(cleaned)
-	if err != nil {
-		// If the path doesn't exist, check its parent
-		if os.IsNotExist(err) {
-			parent := filepath.Dir(cleaned)
-			// Check if parent is the root or within root
-			if parent == rootAbs || strings.HasPrefix(parent, rootPrefix) {
-				// Verify parent directory exists and is within root (symlink check)
-				if parent != rootAbs {
-					parentResolved, parentErr := resolveSymlinks(parent)
-					if parentErr != nil {
-						return "", sandbox.NewError(sandbox.ErrInvalidPath, "securejoin", unsafePath, "failed to resolve parent directory", parentErr)
-					}
-					if !isWithinRoot(parentResolved, rootAbs, rootPrefix) {
-						return "", sandbox.NewError(sandbox.ErrPathEscape, "securejoin", unsafePath, "parent resolves outside root", nil)
-					}
-				}
-				// Parent is safe, return the non-existent path
-				return cleaned, nil
-			}
-			return "", sandbox.NewError(sandbox.ErrPathEscape, "securejoin", unsafePath, "parent outside root", nil)
-		}
-		return "", sandbox.NewError(sandbox.ErrInvalidPath, "securejoin", unsafePath, "failed to resolve path", err)
-	}
-
-	// Verify resolved path is within root
-	if !isWithinRoot(resolved, rootAbs, rootPrefix) {
-		return "", sandbox.NewError(sandbox.ErrPathEscape, "securejoin", unsafePath, "symlink resolves outside root", nil)
-	}
-
-	return resolved, nil
+	return cleaned, nil
 }
 
 // isWithinRoot checks if path is within root (inclusive of root itself).
@@ -142,64 +202,14 @@ func resolveSymlinks(path string) (string, error) {
 	if err != nil {
 		// If the file doesn't exist, that's okay for new file creation
 		// Return the cleaned path without symlink resolution
-		if os.IsNotExist(err) {
+		if errors.Is(err, fs.ErrNotExist) {
 			return path, nil
 		}
 		// Check if it's a "file does not exist" wrapped in PathError
-		if pathErr, ok := err.(*os.PathError); ok && os.IsNotExist(pathErr) {
+		if pathErr, ok := err.(*os.PathError); ok && errors.Is(pathErr, fs.ErrNotExist) {
 			return path, nil
 		}
 		return "", err
 	}
 	return resolved, nil
-}
-
-// RelPath returns the relative path from root to the given path.
-// Both paths must be within the same sandbox root.
-func RelPath(root, fullPath string) (string, error) {
-	rootAbs, err := filepath.Abs(root)
-	if err != nil {
-		return "", err
-	}
-	rootAbs = filepath.Clean(rootAbs)
-
-	fullAbs, err := filepath.Abs(fullPath)
-	if err != nil {
-		return "", err
-	}
-	fullAbs = filepath.Clean(fullAbs)
-
-	// Ensure fullPath starts with root
-	rootPrefix := rootAbs + string(filepath.Separator)
-	if fullAbs == rootAbs {
-		return ".", nil
-	}
-	if !strings.HasPrefix(fullAbs, rootPrefix) {
-		return "", fmt.Errorf("path %q is not within root %q", fullPath, root)
-	}
-
-	// Get relative path
-	rel, err := filepath.Rel(rootAbs, fullAbs)
-	if err != nil {
-		return "", err
-	}
-
-	return rel, nil
-}
-
-// SafeBaseName returns a safe base name for a file.
-// It removes path separators and null bytes.
-func SafeBaseName(name string) string {
-	// Remove null bytes
-	name = strings.ReplaceAll(name, "\x00", "")
-	// Remove path separators
-	name = strings.ReplaceAll(name, "/", "_")
-	name = strings.ReplaceAll(name, "\\", "_")
-	// Remove leading dots (hidden files)
-	name = strings.TrimLeft(name, ".")
-	// Limit length
-	if len(name) > 255 {
-		name = name[:255]
-	}
-	return name
 }

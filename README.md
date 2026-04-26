@@ -229,11 +229,34 @@ go tool cover -html=coverage.out
 
 ## Quality Standards
 
-- Go 1.21+
+- **Go 1.26+** - Uses modern Go features:
+  - `slices` package for efficient sorting
+  - `cmp` package for comparisons
+  - `min`/`max` builtins
+  - `clear` builtin for maps
 - Race condition detection enabled
 - Comprehensive security tests
 - Shell wrapper integration tests
 - `golangci-lint` with security scanners
+
+## Go 1.26 Features
+
+This project leverages modern Go features up to version 1.26:
+
+### Standard Library Enhancements
+- **`slices` package** - Efficient sorting with `slices.SortFunc`
+- **`cmp` package** - Type-safe comparisons with `cmp.Compare`
+- **`maps` package** - Map manipulation utilities
+
+### Language Features
+- **`min`/`max` builtins** - Built-in min/max for ordered types
+- **`clear` builtin** - Efficient map clearing
+- **Generic improvements** - Better type inference and constraints
+
+### Error Handling
+- **`errors.Join`** - Combine multiple errors (Go 1.20+)
+- **`errors.Is`/`errors.As`** - Robust error chain inspection
+- **Structured errors** - All errors include operation, path, and error codes
 
 ## Contributing
 

@@ -1,12 +1,13 @@
 package pathutil
 
 import (
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
-	"github.com/ieshan/go-sandbox"
+	"github.com/c3p0-box/utils/erm"
 )
 
 // resolveTestRoot resolves symlinks in the test directory for consistent comparison.
@@ -68,29 +69,29 @@ func TestSecureJoin_PathTraversal(t *testing.T) {
 		name       string
 		unsafePath string
 		wantErr    bool
-		errCode    sandbox.ErrorCode
+		wantStatus int
 	}{
 		// Simple traversal
-		{"single dotdot", "..", true, sandbox.ErrPathEscape},
-		{"double dotdot", "../..", true, sandbox.ErrPathEscape},
-		{"triple dotdot", "../../..", true, sandbox.ErrPathEscape},
+		{"single dotdot", "..", true, http.StatusBadRequest},
+		{"double dotdot", "../..", true, http.StatusBadRequest},
+		{"triple dotdot", "../../..", true, http.StatusBadRequest},
 
 		// Traversal with prefix
-		{"prefix then escape", "foo/../../../etc/passwd", true, sandbox.ErrPathEscape},
-		{"deep then escape", "a/b/c/../../../../etc/passwd", true, sandbox.ErrPathEscape},
+		{"prefix then escape", "foo/../../../etc/passwd", true, http.StatusBadRequest},
+		{"deep then escape", "a/b/c/../../../../etc/passwd", true, http.StatusBadRequest},
 
 		// Absolute paths
-		{"absolute escape", "/etc/passwd", true, sandbox.ErrPathEscape},
-		{"absolute outside", "/tmp/file.txt", true, sandbox.ErrPathEscape},
-		{"absolute within", root + "/file.txt", false, ""},
+		{"absolute escape", "/etc/passwd", true, http.StatusBadRequest},
+		{"absolute outside", "/tmp/file.txt", true, http.StatusBadRequest},
+		{"absolute within", root + "/file.txt", false, 0},
 
 		// Complex patterns
-		{"dot segments", "./foo/./bar/../../../../../etc/passwd", true, sandbox.ErrPathEscape},
-		{"double slash", "foo//../../etc/passwd", true, sandbox.ErrPathEscape},
+		{"dot segments", "./foo/./bar/../../../../../etc/passwd", true, http.StatusBadRequest},
+		{"double slash", "foo//../../etc/passwd", true, http.StatusBadRequest},
 
 		// From subdirectory
-		{"from subdir escape", "subdir/../../etc/passwd", true, sandbox.ErrPathEscape},
-		{"from subdir valid", "subdir/../file.txt", false, ""},
+		{"from subdir escape", "subdir/../../etc/passwd", true, http.StatusBadRequest},
+		{"from subdir valid", "subdir/../file.txt", false, 0},
 	}
 
 	for _, tt := range tests {
@@ -101,13 +102,9 @@ func TestSecureJoin_PathTraversal(t *testing.T) {
 				return
 			}
 			if tt.wantErr {
-				sandboxErr, ok := err.(*sandbox.Error)
-				if !ok {
-					t.Errorf("SecureJoin() error is not *sandbox.Error: %T", err)
-					return
-				}
-				if sandboxErr.Code != tt.errCode {
-					t.Errorf("SecureJoin() error code = %q, want %q", sandboxErr.Code, tt.errCode)
+				status := erm.Status(err)
+				if status != tt.wantStatus {
+					t.Errorf("SecureJoin() error status = %d, want %d", status, tt.wantStatus)
 				}
 			} else {
 				// Verify result is within root
@@ -139,13 +136,9 @@ func TestSecureJoin_NullBytes(t *testing.T) {
 				t.Errorf("SecureJoin() should reject null bytes")
 				return
 			}
-			sandboxErr, ok := err.(*sandbox.Error)
-			if !ok {
-				t.Errorf("error is not *sandbox.Error: %T", err)
-				return
-			}
-			if sandboxErr.Code != sandbox.ErrInvalidPath {
-				t.Errorf("error code = %q, want %q", sandboxErr.Code, sandbox.ErrInvalidPath)
+			status := erm.Status(err)
+			if status != http.StatusBadRequest {
+				t.Errorf("error status = %d, want %d", status, http.StatusBadRequest)
 			}
 		})
 	}
@@ -178,14 +171,14 @@ func TestSecureJoin_Symlinks(t *testing.T) {
 		name       string
 		unsafePath string
 		wantErr    bool
-		errCode    sandbox.ErrorCode
+		wantStatus int
 	}{
-		{"symlink to outside", "link-to-outside/secret.txt", true, sandbox.ErrPathEscape},
-		{"symlink chain escape", "link-to-link/secret.txt", true, sandbox.ErrPathEscape},
+		{"symlink to outside", "link-to-outside/secret.txt", true, http.StatusBadRequest},
+		{"symlink chain escape", "link-to-link/secret.txt", true, http.StatusBadRequest},
 		// Note: "link-to-outside/../secret.txt" cleans to "secret.txt" which is within root,
 		// so it won't be detected as an escape. This is acceptable behavior.
-		{"valid symlink", "valid-link/file.txt", false, ""},
-		{"symlink within root", "subdir/../valid-link/file.txt", false, ""},
+		{"valid symlink", "valid-link/file.txt", false, 0},
+		{"symlink within root", "subdir/../valid-link/file.txt", false, 0},
 	}
 
 	for _, tt := range tests {
@@ -196,13 +189,9 @@ func TestSecureJoin_Symlinks(t *testing.T) {
 				return
 			}
 			if tt.wantErr {
-				sandboxErr, ok := err.(*sandbox.Error)
-				if !ok {
-					t.Errorf("error is not *sandbox.Error: %T", err)
-					return
-				}
-				if sandboxErr.Code != tt.errCode {
-					t.Errorf("error code = %q, want %q", sandboxErr.Code, tt.errCode)
+				status := erm.Status(err)
+				if status != tt.wantStatus {
+					t.Errorf("error status = %d, want %d", status, tt.wantStatus)
 				}
 			} else {
 				// Verify result is within root
@@ -266,7 +255,7 @@ func TestSecureJoin_Concurrent(t *testing.T) {
 
 	// Run concurrent SecureJoin operations
 	done := make(chan bool, 100)
-	for i := 0; i < 100; i++ {
+	for i := range 100 {
 		go func(n int) {
 			defer func() { done <- true }()
 			path := filepath.Join("subdir", string(rune('a'+n%26)), "file.txt")
@@ -281,61 +270,7 @@ func TestSecureJoin_Concurrent(t *testing.T) {
 		}(i)
 	}
 
-	for i := 0; i < 100; i++ {
+	for range 100 {
 		<-done
-	}
-}
-
-func TestRelPath(t *testing.T) {
-	root := t.TempDir()
-	testFile := filepath.Join(root, "subdir", "file.txt")
-	os.MkdirAll(filepath.Dir(testFile), 0755)
-	os.WriteFile(testFile, []byte("test"), 0644)
-
-	// Valid relative path
-	rel, err := RelPath(root, testFile)
-	if err != nil {
-		t.Errorf("RelPath() error = %v", err)
-	}
-	if rel != "subdir/file.txt" {
-		t.Errorf("RelPath() = %q, want %q", rel, "subdir/file.txt")
-	}
-
-	// Root itself
-	rel, err = RelPath(root, root)
-	if err != nil {
-		t.Errorf("RelPath() error = %v", err)
-	}
-	if rel != "." {
-		t.Errorf("RelPath() = %q, want %q", rel, ".")
-	}
-
-	// Path outside root
-	outside := filepath.Join(t.TempDir(), "outside.txt")
-	_, err = RelPath(root, outside)
-	if err == nil {
-		t.Error("RelPath() should fail for path outside root")
-	}
-}
-
-func TestSafeBaseName(t *testing.T) {
-	tests := []struct {
-		input    string
-		expected string
-	}{
-		{"normal.txt", "normal.txt"},
-		{"path/to/file.txt", "path_to_file.txt"},
-		{"..hidden", "hidden"},
-		{".hidden", "hidden"},
-		{"file\x00.txt", "file.txt"},
-		{"a/b\\c.txt", "a_b_c.txt"},
-		{"", ""},
-	}
-
-	for _, tt := range tests {
-		got := SafeBaseName(tt.input)
-		if got != tt.expected {
-			t.Errorf("SafeBaseName(%q) = %q, want %q", tt.input, got, tt.expected)
-		}
 	}
 }

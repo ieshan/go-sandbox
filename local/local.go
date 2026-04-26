@@ -3,13 +3,19 @@
 package local
 
 import (
+	"cmp"
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
+	"sync"
 
 	"github.com/ieshan/go-sandbox"
+	"github.com/ieshan/go-sandbox/internal/errutil"
 	"github.com/ieshan/go-sandbox/internal/pathutil"
 	"github.com/ieshan/go-sandbox/shell"
 )
@@ -35,6 +41,8 @@ type LocalFS struct {
 	root   string
 	shell  *shell.Wrapper
 	config Config
+	closed bool
+	mu     sync.RWMutex
 }
 
 // New creates a new LocalFS sandbox with root directory control.
@@ -43,7 +51,7 @@ func New(cfg Config) (sandbox.Sandbox, error) {
 	// Resolve root to absolute path
 	rootAbs, err := filepath.Abs(cfg.RootDir)
 	if err != nil {
-		return nil, sandbox.NewError(sandbox.ErrInvalidPath, "new", cfg.RootDir, "failed to resolve root path", err)
+		return nil, errutil.InvalidPath("new", cfg.RootDir, "failed to resolve root path", err)
 	}
 
 	rootAbs = filepath.Clean(rootAbs)
@@ -51,14 +59,14 @@ func New(cfg Config) (sandbox.Sandbox, error) {
 	// Verify root exists and is a directory
 	info, err := os.Stat(rootAbs)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, sandbox.NewError(sandbox.ErrNotFound, "new", cfg.RootDir, "root directory does not exist", err)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, errutil.PathNotFound("new", cfg.RootDir, err)
 		}
-		return nil, sandbox.NewError(sandbox.ErrInvalidPath, "new", cfg.RootDir, "cannot access root directory", err)
+		return nil, errutil.InvalidPath("new", cfg.RootDir, "cannot access root directory", err)
 	}
 
 	if !info.IsDir() {
-		return nil, sandbox.NewError(sandbox.ErrInvalidPath, "new", cfg.RootDir, "root path is not a directory", nil)
+		return nil, errutil.InvalidPath("new", cfg.RootDir, "root path is not a directory", nil)
 	}
 
 	// Create shell wrapper for command execution
@@ -81,29 +89,41 @@ func New(cfg Config) (sandbox.Sandbox, error) {
 }
 
 // ReadFile reads the named file.
-func (fs *LocalFS) ReadFile(ctx context.Context, path string) ([]byte, error) {
-	securePath, err := pathutil.SecureJoin(fs.root, path)
+func (lfs *LocalFS) ReadFile(ctx context.Context, path string) ([]byte, error) {
+	lfs.mu.RLock()
+	defer lfs.mu.RUnlock()
+	if err := lfs.checkClosed(); err != nil {
+		return nil, err
+	}
+
+	securePath, err := pathutil.SecureJoin(lfs.root, path)
 	if err != nil {
 		return nil, err
 	}
 
 	data, err := os.ReadFile(securePath)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, sandbox.NewError(sandbox.ErrNotFound, "read", path, "file not found", err)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, errutil.PathNotFound("read", path, err)
 		}
-		if os.IsPermission(err) {
-			return nil, sandbox.NewError(sandbox.ErrPermission, "read", path, "permission denied", err)
+		if errors.Is(err, fs.ErrPermission) {
+			return nil, errutil.PathPermissionDenied("read", path, err)
 		}
-		return nil, sandbox.NewError(sandbox.ErrInvalidPath, "read", path, "read failed", err)
+		return nil, errutil.InvalidPath("read", path, "read failed", err)
 	}
 
 	return data, nil
 }
 
 // WriteFile writes data to the named file.
-func (fs *LocalFS) WriteFile(ctx context.Context, path string, data []byte, perm sandbox.FileMode) error {
-	securePath, err := pathutil.SecureJoin(fs.root, path)
+func (lfs *LocalFS) WriteFile(ctx context.Context, path string, data []byte, perm sandbox.FileMode) error {
+	lfs.mu.RLock()
+	defer lfs.mu.RUnlock()
+	if err := lfs.checkClosed(); err != nil {
+		return err
+	}
+
+	securePath, err := pathutil.SecureJoin(lfs.root, path)
 	if err != nil {
 		return err
 	}
@@ -111,125 +131,161 @@ func (fs *LocalFS) WriteFile(ctx context.Context, path string, data []byte, perm
 	// Ensure parent directory exists
 	dir := filepath.Dir(securePath)
 	if err := os.MkdirAll(dir, 0755); err != nil {
-		return sandbox.NewError(sandbox.ErrInvalidPath, "write", path, "failed to create parent directory", err)
+		return errutil.InvalidPath("write", path, "failed to create parent directory", err)
 	}
 
 	err = os.WriteFile(securePath, data, os.FileMode(perm))
 	if err != nil {
-		if os.IsPermission(err) {
-			return sandbox.NewError(sandbox.ErrPermission, "write", path, "permission denied", err)
+		if errors.Is(err, fs.ErrPermission) {
+			return errutil.PathPermissionDenied("write", path, err)
 		}
-		return sandbox.NewError(sandbox.ErrInvalidPath, "write", path, "write failed", err)
+		return errutil.InvalidPath("write", path, "write failed", err)
 	}
 
 	return nil
 }
 
 // Mkdir creates a new directory.
-func (fs *LocalFS) Mkdir(ctx context.Context, path string, perm sandbox.FileMode) error {
-	securePath, err := pathutil.SecureJoin(fs.root, path)
+func (lfs *LocalFS) Mkdir(ctx context.Context, path string, perm sandbox.FileMode) error {
+	lfs.mu.RLock()
+	defer lfs.mu.RUnlock()
+	if err := lfs.checkClosed(); err != nil {
+		return err
+	}
+
+	securePath, err := pathutil.SecureJoin(lfs.root, path)
 	if err != nil {
 		return err
 	}
 
 	err = os.Mkdir(securePath, os.FileMode(perm))
 	if err != nil {
-		if os.IsExist(err) {
-			return sandbox.NewError(sandbox.ErrExists, "mkdir", path, "directory already exists", err)
+		if errors.Is(err, fs.ErrExist) {
+			return errutil.PathAlreadyExists("mkdir", path, err)
 		}
-		if os.IsNotExist(err) {
-			return sandbox.NewError(sandbox.ErrNotFound, "mkdir", path, "parent directory does not exist", err)
+		if errors.Is(err, fs.ErrNotExist) {
+			return errutil.PathNotFound("mkdir", path, err)
 		}
-		return sandbox.NewError(sandbox.ErrInvalidPath, "mkdir", path, "mkdir failed", err)
+		return errutil.InvalidPath("mkdir", path, "mkdir failed", err)
 	}
 
 	return nil
 }
 
 // MkdirAll creates a directory and all necessary parents.
-func (fs *LocalFS) MkdirAll(ctx context.Context, path string, perm sandbox.FileMode) error {
-	securePath, err := pathutil.SecureJoin(fs.root, path)
+func (lfs *LocalFS) MkdirAll(ctx context.Context, path string, perm sandbox.FileMode) error {
+	lfs.mu.RLock()
+	defer lfs.mu.RUnlock()
+	if err := lfs.checkClosed(); err != nil {
+		return err
+	}
+
+	securePath, err := pathutil.SecureJoin(lfs.root, path)
 	if err != nil {
 		return err
 	}
 
 	err = os.MkdirAll(securePath, os.FileMode(perm))
 	if err != nil {
-		return sandbox.NewError(sandbox.ErrInvalidPath, "mkdirall", path, "mkdirall failed", err)
+		return errutil.InvalidPath("mkdirall", path, "mkdirall failed", err)
 	}
 
 	return nil
 }
 
 // Remove removes the named file or empty directory.
-func (fs *LocalFS) Remove(ctx context.Context, path string) error {
-	securePath, err := pathutil.SecureJoin(fs.root, path)
+func (lfs *LocalFS) Remove(ctx context.Context, path string) error {
+	lfs.mu.RLock()
+	defer lfs.mu.RUnlock()
+	if err := lfs.checkClosed(); err != nil {
+		return err
+	}
+
+	securePath, err := pathutil.SecureJoin(lfs.root, path)
 	if err != nil {
 		return err
 	}
 
 	err = os.Remove(securePath)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return sandbox.NewError(sandbox.ErrNotFound, "remove", path, "file not found", err)
+		if errors.Is(err, fs.ErrNotExist) {
+			return errutil.PathNotFound("remove", path, err)
 		}
-		return sandbox.NewError(sandbox.ErrInvalidPath, "remove", path, "remove failed", err)
+		return errutil.InvalidPath("remove", path, "remove failed", err)
 	}
 
 	return nil
 }
 
 // RemoveAll removes path and any children.
-func (fs *LocalFS) RemoveAll(ctx context.Context, path string) error {
-	securePath, err := pathutil.SecureJoin(fs.root, path)
+func (lfs *LocalFS) RemoveAll(ctx context.Context, path string) error {
+	lfs.mu.RLock()
+	defer lfs.mu.RUnlock()
+	if err := lfs.checkClosed(); err != nil {
+		return err
+	}
+
+	securePath, err := pathutil.SecureJoin(lfs.root, path)
 	if err != nil {
 		return err
 	}
 
 	err = os.RemoveAll(securePath)
 	if err != nil {
-		return sandbox.NewError(sandbox.ErrInvalidPath, "removeall", path, "removeall failed", err)
+		return errutil.InvalidPath("removeall", path, "removeall failed", err)
 	}
 
 	return nil
 }
 
 // Rename renames (moves) oldpath to newpath.
-func (fs *LocalFS) Rename(ctx context.Context, oldpath, newpath string) error {
-	oldSecure, err := pathutil.SecureJoin(fs.root, oldpath)
+func (lfs *LocalFS) Rename(ctx context.Context, oldpath, newpath string) error {
+	lfs.mu.RLock()
+	defer lfs.mu.RUnlock()
+	if err := lfs.checkClosed(); err != nil {
+		return err
+	}
+
+	oldSecure, err := pathutil.SecureJoin(lfs.root, oldpath)
 	if err != nil {
 		return err
 	}
 
-	newSecure, err := pathutil.SecureJoin(fs.root, newpath)
+	newSecure, err := pathutil.SecureJoin(lfs.root, newpath)
 	if err != nil {
 		return err
 	}
 
 	err = os.Rename(oldSecure, newSecure)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return sandbox.NewError(sandbox.ErrNotFound, "rename", oldpath, "source not found", err)
+		if errors.Is(err, fs.ErrNotExist) {
+			return errutil.PathNotFound("rename", oldpath, err)
 		}
-		return sandbox.NewError(sandbox.ErrInvalidPath, "rename", oldpath, "rename failed", err)
+		return errutil.InvalidPath("rename", oldpath, "rename failed", err)
 	}
 
 	return nil
 }
 
 // Stat returns FileInfo for the named file.
-func (fs *LocalFS) Stat(ctx context.Context, path string) (sandbox.FileInfo, error) {
-	securePath, err := pathutil.SecureJoin(fs.root, path)
+func (lfs *LocalFS) Stat(ctx context.Context, path string) (sandbox.FileInfo, error) {
+	lfs.mu.RLock()
+	defer lfs.mu.RUnlock()
+	if err := lfs.checkClosed(); err != nil {
+		return sandbox.FileInfo{}, err
+	}
+
+	securePath, err := pathutil.SecureJoin(lfs.root, path)
 	if err != nil {
 		return sandbox.FileInfo{}, err
 	}
 
 	info, err := os.Stat(securePath)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return sandbox.FileInfo{}, sandbox.NewError(sandbox.ErrNotFound, "stat", path, "file not found", err)
+		if errors.Is(err, fs.ErrNotExist) {
+			return sandbox.FileInfo{}, errutil.PathNotFound("stat", path, err)
 		}
-		return sandbox.FileInfo{}, sandbox.NewError(sandbox.ErrInvalidPath, "stat", path, "stat failed", err)
+		return sandbox.FileInfo{}, errutil.InvalidPath("stat", path, "stat failed", err)
 	}
 
 	return sandbox.FileInfo{
@@ -242,21 +298,27 @@ func (fs *LocalFS) Stat(ctx context.Context, path string) (sandbox.FileInfo, err
 }
 
 // ReadDir returns a slice of FileInfo describing the directory contents.
-func (fs *LocalFS) ReadDir(ctx context.Context, path string) ([]sandbox.FileInfo, error) {
-	securePath, err := pathutil.SecureJoin(fs.root, path)
+func (lfs *LocalFS) ReadDir(ctx context.Context, path string) ([]sandbox.FileInfo, error) {
+	lfs.mu.RLock()
+	defer lfs.mu.RUnlock()
+	if err := lfs.checkClosed(); err != nil {
+		return nil, err
+	}
+
+	securePath, err := pathutil.SecureJoin(lfs.root, path)
 	if err != nil {
 		return nil, err
 	}
 
 	entries, err := os.ReadDir(securePath)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, sandbox.NewError(sandbox.ErrNotFound, "readdir", path, "directory not found", err)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, errutil.PathNotFound("readdir", path, err)
 		}
-		if os.IsPermission(err) {
-			return nil, sandbox.NewError(sandbox.ErrPermission, "readdir", path, "permission denied", err)
+		if errors.Is(err, fs.ErrPermission) {
+			return nil, errutil.PathPermissionDenied("readdir", path, err)
 		}
-		return nil, sandbox.NewError(sandbox.ErrInvalidPath, "readdir", path, "readdir failed", err)
+		return nil, errutil.InvalidPath("readdir", path, "readdir failed", err)
 	}
 
 	var infos []sandbox.FileInfo
@@ -274,9 +336,9 @@ func (fs *LocalFS) ReadDir(ctx context.Context, path string) ([]sandbox.FileInfo
 		})
 	}
 
-	// Sort by name
-	sort.Slice(infos, func(i, j int) bool {
-		return infos[i].Name < infos[j].Name
+	// Sort by name using slices.SortFunc for better performance (Go 1.21+)
+	slices.SortFunc(infos, func(a, b sandbox.FileInfo) int {
+		return cmp.Compare(a.Name, b.Name)
 	})
 
 	return infos, nil
@@ -287,22 +349,39 @@ func (fs *LocalFS) ReadDir(ctx context.Context, path string) ([]sandbox.FileInfo
 // - Validates all path arguments to file commands
 // - Intercepts cd/pwd to maintain virtual working directory
 // - Blocks access to paths outside the sandbox root
-func (fs *LocalFS) Execute(ctx context.Context, cmd sandbox.Command) (sandbox.ExecResult, error) {
+func (lfs *LocalFS) Execute(ctx context.Context, cmd sandbox.Command) (sandbox.ExecResult, error) {
+	lfs.mu.RLock()
+	defer lfs.mu.RUnlock()
+	if err := lfs.checkClosed(); err != nil {
+		return sandbox.ExecResult{}, err
+	}
+
 	// Merge config env with command env
 	mergedEnv := make(map[string]string)
-	for k, v := range fs.config.Env {
-		mergedEnv[k] = v
-	}
-	for k, v := range cmd.Env {
-		mergedEnv[k] = v
-	}
+	maps.Copy(mergedEnv, lfs.config.Env)
+	maps.Copy(mergedEnv, cmd.Env)
 
 	cmd.Env = mergedEnv
 
-	return fs.shell.Exec(ctx, cmd)
+	return lfs.shell.Exec(ctx, cmd)
 }
 
 // Close releases resources associated with the sandbox.
-func (fs *LocalFS) Close() error {
-	return fs.shell.Close()
+// After Close is called, all operations on the sandbox will fail with ErrClosed.
+func (lfs *LocalFS) Close() error {
+	lfs.mu.Lock()
+	defer lfs.mu.Unlock()
+	if lfs.closed {
+		return nil
+	}
+	lfs.closed = true
+	return lfs.shell.Close()
+}
+
+// checkClosed returns an error if the sandbox is closed.
+func (lfs *LocalFS) checkClosed() error {
+	if lfs.closed {
+		return errutil.SandboxClosed("operation")
+	}
+	return nil
 }

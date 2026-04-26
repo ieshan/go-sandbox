@@ -53,8 +53,8 @@ For true process isolation, use a container-based driver.
 Quick Start
 
 	import (
-	    "github.com/ieshan/go-sandbox/drivers/local"
-	    "github.com/ieshan/go-sandbox/drivers/memory"
+	    "github.com/ieshan/go-sandbox/local"
+	    "github.com/ieshan/go-sandbox/memory"
 	)
 
 	// Local filesystem sandbox

@@ -1,8 +1,25 @@
 package sandbox
 
-import "time"
+import (
+	"time"
+)
 
-// FileMode represents file permissions and mode bits.
+// FileMode represents file permissions and mode bits, similar to os.FileMode.
+// It provides methods for checking file types and permissions.
+//
+// FileMode uses a subset of the standard Unix mode bits and is compatible
+// with permission constants from the os package.
+//
+// Example:
+//
+//	info, _ := fs.Stat(ctx, "script.sh")
+//	if info.Mode.Perm()&0111 != 0 {
+//	    fmt.Println("File is executable")
+//	}
+//
+//	if info.Mode.IsDir() {
+//	    fmt.Println("It's a directory")
+//	}
 type FileMode uint32
 
 const (
@@ -54,6 +71,9 @@ const (
 
 	// ModePerm is a mask for permission bits.
 	ModePerm FileMode = 0777
+
+	// ModeType is a mask for the type bits.
+	ModeType FileMode = ModeDir | ModeSymlink | ModeNamedPipe | ModeSocket | ModeDevice | ModeCharDevice
 )
 
 // String returns the string representation of the file mode.
@@ -89,21 +109,41 @@ func (m FileMode) Perm() FileMode {
 	return m & ModePerm
 }
 
-// ModeType is a mask for the type bits.
-const ModeType = ModeDir | ModeSymlink | ModeNamedPipe | ModeSocket | ModeDevice | ModeCharDevice
-
-// FileInfo describes a file and is returned by Stat.
+// FileInfo describes a file or directory and is returned by [FS.Stat] and [FS.ReadDir].
+// It provides metadata about the file including name, size, permissions,
+// modification time, and whether it is a directory.
+//
+// FileInfo is similar to os.FileInfo but uses sandbox.FileMode for permissions.
+//
+// Example:
+//
+//	info, err := fs.Stat(ctx, "document.pdf")
+//	if err != nil {
+//	    log.Fatal(err)
+//	}
+//	fmt.Printf("Name: %s\n", info.Name)
+//	fmt.Printf("Size: %d bytes\n", info.Size)
+//	fmt.Printf("Permissions: %o\n", info.Mode.Perm())
+//	fmt.Printf("Modified: %v\n", info.ModTime)
 type FileInfo struct {
-	Name    string
-	Size    int64
-	Mode    FileMode
+	// Name is the base name of the file (not the full path).
+	// For example, "document.pdf" not "/home/user/document.pdf".
+	Name string
+
+	// Size is the size of the file in bytes.
+	// For directories, Size is implementation-dependent (typically 0 or
+	// the size of directory metadata).
+	Size int64
+
+	// Mode is the file mode and permission bits.
+	// Use Mode.IsDir() to check if it's a directory.
+	// Use Mode.Perm() to get the Unix permission bits.
+	Mode FileMode
+
+	// ModTime is the modification time of the file.
 	ModTime time.Time
-	IsDir   bool
+
+	// IsDir reports whether the entry is a directory.
+	// This is equivalent to Mode.IsDir() but provided for convenience.
+	IsDir bool
 }
-
-// FileInfoSlice is a slice of FileInfo for sorting.
-type FileInfoSlice []FileInfo
-
-func (p FileInfoSlice) Len() int           { return len(p) }
-func (p FileInfoSlice) Less(i, j int) bool { return p[i].Name < p[j].Name }
-func (p FileInfoSlice) Swap(i, j int)      { p[i], p[j] = p[j], p[i] }

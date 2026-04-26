@@ -1,4 +1,3 @@
-// Package sandbox provides a filesystem sandbox abstraction.
 package sandbox
 
 // ErrorCode represents a machine-readable error code.

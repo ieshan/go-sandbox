@@ -3,12 +3,14 @@ package local
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/c3p0-box/utils/erm"
 	"github.com/ieshan/go-sandbox"
 )
 
@@ -89,13 +91,9 @@ func TestLocalFS_NotFound(t *testing.T) {
 		t.Error("ReadFile should fail for nonexistent file")
 	}
 
-	sandboxErr, ok := err.(*sandbox.Error)
-	if !ok {
-		t.Fatalf("error is not *sandbox.Error: %T", err)
-	}
-
-	if sandboxErr.Code != sandbox.ErrNotFound {
-		t.Errorf("error code = %q, want %q", sandboxErr.Code, sandbox.ErrNotFound)
+	status := erm.Status(err)
+	if status != http.StatusNotFound {
+		t.Errorf("error status = %d, want %d", status, http.StatusNotFound)
 	}
 }
 
@@ -303,28 +301,29 @@ func TestLocalFS_PathEscape(t *testing.T) {
 
 	ctx := context.Background()
 
-	// Try various escape attempts
-	escapeAttempts := []string{
-		"../outside.txt",
-		"../../outside.txt",
-		"sub/../../../outside.txt",
-		"/etc/passwd",
+	// Table-driven test for various escape attempts
+	escapeAttempts := []struct {
+		name string
+		path string
+	}{
+		{"single_dotdot", "../outside.txt"},
+		{"double_dotdot", "../../outside.txt"},
+		{"deep_escape", "sub/../../../outside.txt"},
+		{"absolute_outside", "/etc/passwd"},
 	}
 
-	for _, path := range escapeAttempts {
-		_, err := fs.ReadFile(ctx, path)
-		if err == nil {
-			t.Errorf("ReadFile(%q) should fail with path escape", path)
-			continue
-		}
-		sandboxErr, ok := err.(*sandbox.Error)
-		if !ok {
-			t.Errorf("ReadFile(%q) error type = %T, want *sandbox.Error", path, err)
-			continue
-		}
-		if sandboxErr.Code != sandbox.ErrPathEscape {
-			t.Errorf("ReadFile(%q) code = %q, want %q", path, sandboxErr.Code, sandbox.ErrPathEscape)
-		}
+	for _, tt := range escapeAttempts {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := fs.ReadFile(ctx, tt.path)
+			if err == nil {
+				t.Errorf("ReadFile(%q) should fail with path escape", tt.path)
+				return
+			}
+			status := erm.Status(err)
+			if status != http.StatusBadRequest {
+				t.Errorf("ReadFile(%q) status = %d, want %d", tt.path, status, http.StatusBadRequest)
+			}
+		})
 	}
 }
 
@@ -350,34 +349,64 @@ func TestLocalFS_SymlinkEscape(t *testing.T) {
 		t.Error("ReadFile through symlink escape should fail")
 	}
 
-	// Check that the error is path escape
-	sandboxErr, ok := err.(*sandbox.Error)
-	if ok && sandboxErr.Code != sandbox.ErrPathEscape && sandboxErr.Code != sandbox.ErrNotFound {
-		t.Errorf("error code = %q, want %q or %q", sandboxErr.Code, sandbox.ErrPathEscape, sandbox.ErrNotFound)
+	// Check that the error is path escape or not found
+	status := erm.Status(err)
+	if status != http.StatusBadRequest && status != http.StatusNotFound {
+		t.Errorf("error status = %d, want %d or %d", status, http.StatusBadRequest, http.StatusNotFound)
 	}
 }
 
-func TestLocalFS_Execute_Simple(t *testing.T) {
+func TestLocalFS_Execute_Basic(t *testing.T) {
 	fs, _, cleanup := setupTestSandbox(t)
 	defer cleanup()
 
 	ctx := context.Background()
 
-	result, err := fs.Execute(ctx, sandbox.Command{
-		Args: []string{"echo", "hello"},
-	})
-	if err != nil {
-		t.Fatalf("Execute() error = %v", err)
+	// Create file for pipe test
+	fs.WriteFile(ctx, "data.txt", []byte("line1\nline2\nline3\n"), 0644)
+
+	// Table-driven tests for basic execute scenarios
+	tests := []struct {
+		name       string
+		cmd        sandbox.Command
+		wantOutput string
+		wantErr    bool
+	}{
+		{
+			name:       "simple_echo",
+			cmd:        sandbox.Command{Args: []string{"echo", "hello"}},
+			wantOutput: "hello",
+		},
+		{
+			name:       "environment_variable",
+			cmd:        sandbox.Command{Args: []string{"sh", "-c", "echo $MYVAR"}, Env: map[string]string{"MYVAR": "custom_value"}},
+			wantOutput: "custom_value",
+		},
+		{
+			name:       "pipe_command",
+			cmd:        sandbox.Command{Args: []string{"sh", "-c", "cat data.txt | grep line2"}},
+			wantOutput: "line2",
+		},
 	}
 
-	if !result.Success() {
-		t.Logf("stderr: %s", string(result.Stderr))
-		t.Errorf("Execute() exit code = %d, want 0", result.ExitCode)
-	}
-
-	output := strings.TrimSpace(string(result.Stdout))
-	if output != "hello" {
-		t.Errorf("Execute() stdout = %q, want %q", output, "hello")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result, err := fs.Execute(ctx, tt.cmd)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("Execute() error = %v, wantErr %v", err, tt.wantErr)
+			}
+			if err != nil {
+				return
+			}
+			if !result.Success() {
+				t.Logf("stderr: %s", string(result.Stderr))
+				t.Errorf("Execute() exit code = %d, want 0", result.ExitCode)
+			}
+			output := strings.TrimSpace(string(result.Stdout))
+			if output != tt.wantOutput {
+				t.Errorf("Execute() stdout = %q, want %q", output, tt.wantOutput)
+			}
+		})
 	}
 }
 
@@ -480,58 +509,6 @@ func TestLocalFS_Execute_Timeout(t *testing.T) {
 	}
 }
 
-func TestLocalFS_Execute_Environment(t *testing.T) {
-	fs, _, cleanup := setupTestSandbox(t)
-	defer cleanup()
-
-	ctx := context.Background()
-
-	result, err := fs.Execute(ctx, sandbox.Command{
-		Args: []string{"sh", "-c", "echo $MYVAR"},
-		Env:  map[string]string{"MYVAR": "custom_value"},
-	})
-	if err != nil {
-		t.Fatalf("Execute() error = %v", err)
-	}
-
-	if !result.Success() {
-		t.Logf("stderr: %s", string(result.Stderr))
-		t.Errorf("Execute() exit code = %d, want 0", result.ExitCode)
-	}
-
-	output := strings.TrimSpace(string(result.Stdout))
-	if output != "custom_value" {
-		t.Errorf("Execute() stdout = %q, want %q", output, "custom_value")
-	}
-}
-
-func TestLocalFS_Execute_Pipe(t *testing.T) {
-	fs, _, cleanup := setupTestSandbox(t)
-	defer cleanup()
-
-	ctx := context.Background()
-
-	// Create file
-	fs.WriteFile(ctx, "data.txt", []byte("line1\nline2\nline3\n"), 0644)
-
-	result, err := fs.Execute(ctx, sandbox.Command{
-		Args: []string{"sh", "-c", "cat data.txt | grep line2"},
-	})
-	if err != nil {
-		t.Fatalf("Execute() error = %v", err)
-	}
-
-	if !result.Success() {
-		t.Logf("stderr: %s", string(result.Stderr))
-		t.Errorf("Execute() exit code = %d, want 0", result.ExitCode)
-	}
-
-	output := strings.TrimSpace(string(result.Stdout))
-	if output != "line2" {
-		t.Errorf("Execute() stdout = %q, want %q", output, "line2")
-	}
-}
-
 func TestLocalFS_Concurrent(t *testing.T) {
 	fs, _, cleanup := setupTestSandbox(t)
 	defer cleanup()
@@ -545,17 +522,17 @@ func TestLocalFS_Concurrent(t *testing.T) {
 	}
 	results := make(chan writeResult, 100)
 
-	for i := 0; i < 100; i++ {
+	for i := range 100 {
 		go func(n int) {
 			path := fmt.Sprintf("file%d.txt", n)
-			data := []byte(fmt.Sprintf("content %d", n))
+			data := fmt.Appendf(nil, "content %d", n)
 			err := fs.WriteFile(ctx, path, data, 0644)
 			results <- writeResult{num: n, err: err}
 		}(i)
 	}
 
 	// Collect results
-	for i := 0; i < 100; i++ {
+	for range 100 {
 		res := <-results
 		if res.err != nil {
 			t.Errorf("WriteFile(file%d.txt) error: %v", res.num, res.err)
@@ -563,7 +540,7 @@ func TestLocalFS_Concurrent(t *testing.T) {
 	}
 
 	// Verify all files exist
-	for i := 0; i < 100; i++ {
+	for i := range 100 {
 		path := fmt.Sprintf("file%d.txt", i)
 		_, err := fs.Stat(ctx, path)
 		if err != nil {
@@ -576,10 +553,109 @@ func TestLocalFS_Close(t *testing.T) {
 	fs, _, cleanup := setupTestSandbox(t)
 	cleanup() // Close immediately
 
-	// Further operations should fail
+	// All operations should fail after close
 	ctx := context.Background()
+
 	_, err := fs.ReadFile(ctx, "test.txt")
 	if err == nil {
 		t.Error("ReadFile should fail after Close")
+	}
+
+	err = fs.WriteFile(ctx, "test.txt", []byte("test"), 0644)
+	if err == nil {
+		t.Error("WriteFile should fail after Close")
+	}
+
+	err = fs.Mkdir(ctx, "testdir", 0755)
+	if err == nil {
+		t.Error("Mkdir should fail after Close")
+	}
+
+	_, err = fs.Stat(ctx, "test.txt")
+	if err == nil {
+		t.Error("Stat should fail after Close")
+	}
+}
+
+func TestLocalFS_RenameDirectory(t *testing.T) {
+	fs, _, cleanup := setupTestSandbox(t)
+	defer cleanup()
+
+	ctx := context.Background()
+
+	// Create directory with files
+	fs.Mkdir(ctx, "olddir", 0755)
+	fs.WriteFile(ctx, "olddir/file.txt", []byte("content"), 0644)
+
+	// Rename directory
+	err := fs.Rename(ctx, "olddir", "newdir")
+	if err != nil {
+		t.Fatalf("Rename() error = %v", err)
+	}
+
+	// Verify old directory gone
+	_, err = fs.Stat(ctx, "olddir")
+	if err == nil {
+		t.Error("olddir should not exist")
+	}
+
+	// Verify file accessible in new location
+	data, err := fs.ReadFile(ctx, "newdir/file.txt")
+	if err != nil {
+		t.Fatalf("ReadFile(newdir/file.txt) error = %v", err)
+	}
+	if string(data) != "content" {
+		t.Errorf("file content = %q, want %q", data, "content")
+	}
+}
+
+func TestLocalFS_EmptyPath(t *testing.T) {
+	fs, _, cleanup := setupTestSandbox(t)
+	defer cleanup()
+
+	ctx := context.Background()
+
+	// Empty path should resolve to root
+	info, err := fs.Stat(ctx, "")
+	if err != nil {
+		t.Fatalf("Stat(\"\") error = %v", err)
+	}
+	if !info.IsDir {
+		t.Error("Stat(\"\") should return root directory")
+	}
+}
+
+func TestLocalFS_Execute_InvalidWorkingDir(t *testing.T) {
+	fs, _, cleanup := setupTestSandbox(t)
+	defer cleanup()
+
+	ctx := context.Background()
+
+	// Try to execute with working directory that escapes sandbox
+	_, err := fs.Execute(ctx, sandbox.Command{
+		Args:       []string{"pwd"},
+		WorkingDir: "../../../etc",
+	})
+
+	if err == nil {
+		t.Error("Execute with escape WorkingDir should fail")
+	}
+}
+
+func TestLocalFS_PermissionDenied(t *testing.T) {
+	fs, _, cleanup := setupTestSandbox(t)
+	defer cleanup()
+
+	ctx := context.Background()
+
+	// Create a file with no read permissions
+	fs.WriteFile(ctx, "secret.txt", []byte("secret"), 0000)
+
+	// Try to read it
+	_, err := fs.ReadFile(ctx, "secret.txt")
+	if err == nil {
+		// Permission might not be enforced in test environment
+		// Just verify no panic occurs
+		t.Logf("ReadFile on 0000 file: %v", err)
 	}
 }

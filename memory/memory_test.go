@@ -3,9 +3,11 @@ package memory
 import (
 	"context"
 	"fmt"
-	"sort"
+	"net/http"
+	"slices"
 	"testing"
 
+	"github.com/c3p0-box/utils/erm"
 	"github.com/ieshan/go-sandbox"
 )
 
@@ -73,14 +75,9 @@ func TestMemoryFS_NotFound(t *testing.T) {
 		t.Error("ReadFile should fail for nonexistent file")
 	}
 
-	sandboxErr, ok := err.(*sandbox.Error)
-	if !ok {
-		t.Errorf("error is not *sandbox.Error: %T", err)
-		return
-	}
-
-	if sandboxErr.Code != sandbox.ErrNotFound {
-		t.Errorf("error code = %q, want %q", sandboxErr.Code, sandbox.ErrNotFound)
+	status := erm.Status(err)
+	if status != http.StatusNotFound {
+		t.Errorf("error status = %d, want %d", status, http.StatusNotFound)
 	}
 }
 
@@ -105,9 +102,9 @@ func TestMemoryFS_IsDir(t *testing.T) {
 		t.Error("ReadFile should fail for directory")
 	}
 
-	sandboxErr, ok := err.(*sandbox.Error)
-	if !ok || sandboxErr.Code != sandbox.ErrInvalidPath {
-		t.Errorf("error code = %q, want %q", sandboxErr.Code, sandbox.ErrInvalidPath)
+	status := erm.Status(err)
+	if status != http.StatusBadRequest {
+		t.Errorf("error status = %d, want %d", status, http.StatusBadRequest)
 	}
 }
 
@@ -360,7 +357,7 @@ func TestMemoryFS_ReadDir(t *testing.T) {
 	}
 
 	expected := []string{"a.txt", "b.txt", "c.txt", "dir1"}
-	if !slicesEqual(names, expected) {
+	if !slices.Equal(names, expected) {
 		t.Errorf("ReadDir names = %v, want %v", names, expected)
 	}
 
@@ -385,9 +382,9 @@ func TestMemoryFS_Execute(t *testing.T) {
 		t.Error("Execute should fail for memory sandbox")
 	}
 
-	sandboxErr, ok := err.(*sandbox.Error)
-	if !ok || sandboxErr.Code != sandbox.ErrExecFailed {
-		t.Errorf("error code = %q, want %q", sandboxErr.Code, sandbox.ErrExecFailed)
+	status := erm.Status(err)
+	if status != http.StatusInternalServerError {
+		t.Errorf("error status = %d, want %d", status, http.StatusInternalServerError)
 	}
 }
 
@@ -436,9 +433,9 @@ func TestMemoryFS_PathEscape(t *testing.T) {
 			t.Errorf("WriteFile(%q) should fail with path escape", path)
 			continue
 		}
-		sandboxErr, ok := err.(*sandbox.Error)
-		if !ok || sandboxErr.Code != sandbox.ErrPathEscape {
-			t.Errorf("WriteFile(%q) error code = %q, want %q", path, sandboxErr.Code, sandbox.ErrPathEscape)
+		status := erm.Status(err)
+		if status != http.StatusBadRequest {
+			t.Errorf("WriteFile(%q) error status = %d, want %d", path, status, http.StatusBadRequest)
 		}
 	}
 }
@@ -459,17 +456,17 @@ func TestMemoryFS_Concurrent(t *testing.T) {
 	}
 	results := make(chan writeResult, 100)
 
-	for i := 0; i < 100; i++ {
+	for i := range 100 {
 		go func(n int) {
 			path := fmt.Sprintf("/file%d.txt", n)
-			data := []byte(fmt.Sprintf("content %d", n))
+			data := fmt.Appendf(nil, "content %d", n)
 			err := fs.WriteFile(ctx, path, data, 0644)
 			results <- writeResult{num: n, err: err}
 		}(i)
 	}
 
 	// Collect results
-	for i := 0; i < 100; i++ {
+	for range 100 {
 		res := <-results
 		if res.err != nil {
 			t.Errorf("WriteFile(file%d.txt) error: %v", res.num, res.err)
@@ -477,7 +474,7 @@ func TestMemoryFS_Concurrent(t *testing.T) {
 	}
 
 	// Verify all files exist
-	for i := 0; i < 100; i++ {
+	for i := range 100 {
 		path := fmt.Sprintf("/file%d.txt", i)
 		_, err := fs.Stat(ctx, path)
 		if err != nil {
@@ -486,16 +483,139 @@ func TestMemoryFS_Concurrent(t *testing.T) {
 	}
 }
 
-func slicesEqual(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
+func TestMemoryFS_RenameDirectory(t *testing.T) {
+	fs, err := New(Config{})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
 	}
-	sort.Strings(a)
-	sort.Strings(b)
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
+	defer fs.Close()
+
+	ctx := context.Background()
+
+	// Create directory with nested content
+	fs.MkdirAll(ctx, "/olddir/subdir", 0755)
+	fs.WriteFile(ctx, "/olddir/file.txt", []byte("content"), 0644)
+	fs.WriteFile(ctx, "/olddir/subdir/nested.txt", []byte("nested"), 0644)
+
+	// Rename directory
+	err = fs.Rename(ctx, "/olddir", "/newdir")
+	if err != nil {
+		t.Fatalf("Rename() error = %v", err)
 	}
-	return true
+
+	// Verify old directory gone
+	_, err = fs.Stat(ctx, "/olddir")
+	if err == nil {
+		t.Error("olddir should not exist")
+	}
+
+	// Verify files accessible in new location
+	data, err := fs.ReadFile(ctx, "/newdir/file.txt")
+	if err != nil {
+		t.Fatalf("ReadFile(/newdir/file.txt) error = %v", err)
+	}
+	if string(data) != "content" {
+		t.Errorf("file content = %q, want %q", data, "content")
+	}
+
+	// Verify nested file accessible
+	data, err = fs.ReadFile(ctx, "/newdir/subdir/nested.txt")
+	if err != nil {
+		t.Fatalf("ReadFile(/newdir/subdir/nested.txt) error = %v", err)
+	}
+	if string(data) != "nested" {
+		t.Errorf("nested content = %q, want %q", data, "nested")
+	}
+}
+
+func TestMemoryFS_WriteToDirectory(t *testing.T) {
+	fs, err := New(Config{})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer fs.Close()
+
+	ctx := context.Background()
+
+	// Create directory
+	fs.Mkdir(ctx, "/mydir", 0755)
+
+	// Try to write to directory path
+	err = fs.WriteFile(ctx, "/mydir", []byte("test"), 0644)
+	if err == nil {
+		t.Error("WriteFile to directory should fail")
+	}
+}
+
+func TestMemoryFS_RenameNonExistent(t *testing.T) {
+	fs, err := New(Config{})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer fs.Close()
+
+	ctx := context.Background()
+
+	// Try to rename non-existent file
+	err = fs.Rename(ctx, "/nonexistent", "/dest")
+	if err == nil {
+		t.Error("Rename of non-existent file should fail")
+	}
+}
+
+func TestMemoryFS_RenameToNonExistentParent(t *testing.T) {
+	fs, err := New(Config{})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer fs.Close()
+
+	ctx := context.Background()
+
+	fs.WriteFile(ctx, "/file.txt", []byte("content"), 0644)
+
+	// Try to rename to path with non-existent parent
+	err = fs.Rename(ctx, "/file.txt", "/nonexistent/file.txt")
+	if err == nil {
+		t.Error("Rename to non-existent parent should fail")
+	}
+}
+
+func TestMemoryFS_EmptyPath(t *testing.T) {
+	fs, err := New(Config{})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer fs.Close()
+
+	ctx := context.Background()
+
+	// Empty path should fail (different from local which resolves to root)
+	_, err = fs.Stat(ctx, "")
+	if err == nil {
+		t.Error("Stat(\"\") should fail in memory sandbox")
+	}
+}
+
+func TestMemoryFS_ReadDirNotDirectory(t *testing.T) {
+	fs, err := New(Config{})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer fs.Close()
+
+	ctx := context.Background()
+
+	// Create file and try to read it as directory
+	fs.WriteFile(ctx, "/file.txt", []byte("content"), 0644)
+
+	_, err = fs.ReadDir(ctx, "/file.txt")
+	if err == nil {
+		t.Error("ReadDir on file should fail")
+	}
+
+	status := erm.Status(err)
+	if status != http.StatusBadRequest {
+		t.Errorf("error status = %d, want %d", status, http.StatusBadRequest)
+	}
 }

@@ -4,15 +4,18 @@ package memory
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"fmt"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/ieshan/go-sandbox"
+	"github.com/ieshan/go-sandbox/internal/errutil"
+	"github.com/ieshan/go-sandbox/internal/pathutil"
 )
 
 // Config configures the memory sandbox.
@@ -62,45 +65,39 @@ type MemoryFS struct {
 	closed bool
 }
 
-// normalizePath normalizes and validates a path.
+// normalizePath normalizes and validates a path using shared validation logic.
 func (fs *MemoryFS) normalizePath(path string) (string, error) {
 	if path == "" {
-		return "", sandbox.NewError(sandbox.ErrInvalidPath, "normalize", path, "empty path", nil)
+		return "", errutil.InvalidPath("normalize", path, "empty path", nil)
 	}
 
-	// Clean the path
+	// Use shared validation for null bytes, UTF-8, and path length
+	if err := pathutil.ValidatePathSyntax(path); err != nil {
+		return "", err
+	}
+
+	// Clean the path first
 	path = filepath.Clean(path)
 
-	// Handle root "/" specially
+	// Handle root "/" specially - paths must be absolute and not escape via ..
 	if fs.root == "/" {
-		// Path must be absolute (start with /)
 		if !strings.HasPrefix(path, "/") {
-			return "", sandbox.NewError(sandbox.ErrPathEscape, "normalize", path, "path must be absolute", nil)
+			return "", errutil.PathEscape("normalize", path)
 		}
-		// Check for escape via ..
-		// Cleaned path like /../etc would become /etc, but /.. stays as /
+		// Check for escape via .. (e.g., "/../etc" would escape)
 		if path != "/" && strings.HasPrefix(path, "/..") {
-			return "", sandbox.NewError(sandbox.ErrPathEscape, "normalize", path, "path escapes root", nil)
+			return "", errutil.PathEscape("normalize", path)
 		}
 		return path, nil
 	}
 
-	// For non-root roots, ensure it starts with root
-	if !strings.HasPrefix(path, fs.root) {
-		return "", sandbox.NewError(sandbox.ErrPathEscape, "normalize", path, "path outside root", nil)
+	// For non-root roots, use shared path traversal check with virtual root
+	cleaned, err := pathutil.CheckPathTraversal(fs.root, path)
+	if err != nil {
+		return "", err
 	}
 
-	// Handle root itself
-	if path == fs.root {
-		return path, nil
-	}
-
-	// Ensure it's within root (check for ../ escaping)
-	if !strings.HasPrefix(path+string(filepath.Separator), fs.root+string(filepath.Separator)) {
-		return "", sandbox.NewError(sandbox.ErrPathEscape, "normalize", path, "path escapes root", nil)
-	}
-
-	return path, nil
+	return cleaned, nil
 }
 
 // getNode returns a node at the given path.
@@ -112,37 +109,10 @@ func (fs *MemoryFS) getNode(path string) (*memNode, error) {
 
 	node, ok := fs.nodes[path]
 	if !ok {
-		return nil, sandbox.NewError(sandbox.ErrNotFound, "get", path, "no such file or directory", nil)
+		return nil, errutil.PathNotFound("get", path, nil)
 	}
 
 	return node, nil
-}
-
-// createNode creates a new node at path with the given parent.
-func (fs *MemoryFS) createNode(path string, parent *memNode, name string, node *memNode) error {
-	if _, exists := fs.nodes[path]; exists {
-		return sandbox.NewError(sandbox.ErrExists, "create", path, "file exists", nil)
-	}
-
-	parent.children[name] = node
-	fs.nodes[path] = node
-	return nil
-}
-
-// removeNode removes a node from the filesystem.
-func (fs *MemoryFS) removeNode(path string, parent *memNode, name string) error {
-	node, ok := fs.nodes[path]
-	if !ok {
-		return sandbox.NewError(sandbox.ErrNotFound, "remove", path, "no such file or directory", nil)
-	}
-
-	if node.isDir && len(node.children) > 0 {
-		return sandbox.NewError(sandbox.ErrExists, "remove", path, "directory not empty", nil)
-	}
-
-	delete(parent.children, name)
-	delete(fs.nodes, path)
-	return nil
 }
 
 // ReadFile reads the named file.
@@ -151,7 +121,7 @@ func (fs *MemoryFS) ReadFile(ctx context.Context, path string) ([]byte, error) {
 	defer fs.mu.RUnlock()
 
 	if fs.closed {
-		return nil, sandbox.NewError(sandbox.ErrClosed, "read", path, "sandbox is closed", nil)
+		return nil, errutil.SandboxClosed("read")
 	}
 
 	node, err := fs.getNode(path)
@@ -160,7 +130,7 @@ func (fs *MemoryFS) ReadFile(ctx context.Context, path string) ([]byte, error) {
 	}
 
 	if node.isDir {
-		return nil, sandbox.NewError(sandbox.ErrInvalidPath, "read", path, "is a directory", nil)
+		return nil, errutil.InvalidPath("read", path, "is a directory", nil)
 	}
 
 	// Return a copy to prevent external modification
@@ -173,7 +143,7 @@ func (fs *MemoryFS) WriteFile(ctx context.Context, path string, data []byte, per
 	defer fs.mu.Unlock()
 
 	if fs.closed {
-		return sandbox.NewError(sandbox.ErrClosed, "write", path, "sandbox is closed", nil)
+		return errutil.SandboxClosed("write")
 	}
 
 	path, err := fs.normalizePath(path)
@@ -185,11 +155,11 @@ func (fs *MemoryFS) WriteFile(ctx context.Context, path string, data []byte, per
 	dir := filepath.Dir(path)
 	parent, err := fs.getNode(dir)
 	if err != nil {
-		return sandbox.NewError(sandbox.ErrNotFound, "write", path, "parent directory does not exist", nil)
+		return errutil.PathNotFound("write", path, nil)
 	}
 
 	if !parent.isDir {
-		return sandbox.NewError(sandbox.ErrInvalidPath, "write", path, "parent is not a directory", nil)
+		return errutil.InvalidPath("write", path, "parent is not a directory", nil)
 	}
 
 	name := filepath.Base(path)
@@ -197,7 +167,7 @@ func (fs *MemoryFS) WriteFile(ctx context.Context, path string, data []byte, per
 	// Check if node exists
 	if node, exists := fs.nodes[path]; exists {
 		if node.isDir {
-			return sandbox.NewError(sandbox.ErrInvalidPath, "write", path, "is a directory", nil)
+			return errutil.InvalidPath("write", path, "is a directory", nil)
 		}
 		// Update existing file
 		node.content = append([]byte(nil), data...)
@@ -226,7 +196,7 @@ func (fs *MemoryFS) Mkdir(ctx context.Context, path string, perm sandbox.FileMod
 	defer fs.mu.Unlock()
 
 	if fs.closed {
-		return sandbox.NewError(sandbox.ErrClosed, "mkdir", path, "sandbox is closed", nil)
+		return errutil.SandboxClosed("mkdir")
 	}
 
 	path, err := fs.normalizePath(path)
@@ -238,17 +208,17 @@ func (fs *MemoryFS) Mkdir(ctx context.Context, path string, perm sandbox.FileMod
 	dir := filepath.Dir(path)
 	parent, err := fs.getNode(dir)
 	if err != nil {
-		return sandbox.NewError(sandbox.ErrNotFound, "mkdir", path, "parent directory does not exist", nil)
+		return errutil.PathNotFound("mkdir", path, nil)
 	}
 
 	if !parent.isDir {
-		return sandbox.NewError(sandbox.ErrInvalidPath, "mkdir", path, "parent is not a directory", nil)
+		return errutil.InvalidPath("mkdir", path, "parent is not a directory", nil)
 	}
 
 	name := filepath.Base(path)
 
 	if _, exists := fs.nodes[path]; exists {
-		return sandbox.NewError(sandbox.ErrExists, "mkdir", path, "file exists", nil)
+		return errutil.PathAlreadyExists("mkdir", path, nil)
 	}
 
 	node := &memNode{
@@ -270,7 +240,7 @@ func (fs *MemoryFS) MkdirAll(ctx context.Context, path string, perm sandbox.File
 	defer fs.mu.Unlock()
 
 	if fs.closed {
-		return sandbox.NewError(sandbox.ErrClosed, "mkdirall", path, "sandbox is closed", nil)
+		return errutil.SandboxClosed("mkdirall")
 	}
 
 	path, err := fs.normalizePath(path)
@@ -293,10 +263,10 @@ func (fs *MemoryFS) MkdirAll(ctx context.Context, path string, perm sandbox.File
 			parentPath := filepath.Dir(current)
 			parent, ok := fs.nodes[parentPath]
 			if !ok {
-				return sandbox.NewError(sandbox.ErrNotFound, "mkdirall", current, "parent directory does not exist", nil)
+				return errutil.PathNotFound("mkdirall", current, nil)
 			}
 			if !parent.isDir {
-				return sandbox.NewError(sandbox.ErrInvalidPath, "mkdirall", current, "parent is not a directory", nil)
+				return errutil.InvalidPath("mkdirall", current, "parent is not a directory", nil)
 			}
 
 			name := filepath.Base(current)
@@ -321,7 +291,7 @@ func (fs *MemoryFS) Remove(ctx context.Context, path string) error {
 	defer fs.mu.Unlock()
 
 	if fs.closed {
-		return sandbox.NewError(sandbox.ErrClosed, "remove", path, "sandbox is closed", nil)
+		return errutil.SandboxClosed("remove")
 	}
 
 	path, err := fs.normalizePath(path)
@@ -330,7 +300,7 @@ func (fs *MemoryFS) Remove(ctx context.Context, path string) error {
 	}
 
 	if path == fs.root {
-		return sandbox.NewError(sandbox.ErrPermission, "remove", path, "cannot remove root directory", nil)
+		return errutil.PathPermissionDenied("remove", path, nil)
 	}
 
 	dir := filepath.Dir(path)
@@ -339,8 +309,20 @@ func (fs *MemoryFS) Remove(ctx context.Context, path string) error {
 		return err
 	}
 
+	// Check if node exists and is empty directory
+	node, ok := fs.nodes[path]
+	if !ok {
+		return errutil.PathNotFound("remove", path, nil)
+	}
+
+	if node.isDir && len(node.children) > 0 {
+		return errutil.InvalidPath("remove", path, "directory not empty", nil)
+	}
+
 	name := filepath.Base(path)
-	return fs.removeNode(path, parent, name)
+	delete(parent.children, name)
+	delete(fs.nodes, path)
+	return nil
 }
 
 // RemoveAll removes path and any children.
@@ -348,8 +330,14 @@ func (fs *MemoryFS) RemoveAll(ctx context.Context, path string) error {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 
+	return fs.removeAllLocked(ctx, path)
+}
+
+// removeAllLocked is the internal implementation of RemoveAll.
+// Caller must hold fs.mu lock.
+func (fs *MemoryFS) removeAllLocked(ctx context.Context, path string) error {
 	if fs.closed {
-		return sandbox.NewError(sandbox.ErrClosed, "removeall", path, "sandbox is closed", nil)
+		return errutil.SandboxClosed("removeall")
 	}
 
 	path, err := fs.normalizePath(path)
@@ -358,7 +346,7 @@ func (fs *MemoryFS) RemoveAll(ctx context.Context, path string) error {
 	}
 
 	if path == fs.root {
-		return sandbox.NewError(sandbox.ErrPermission, "removeall", path, "cannot remove root directory", nil)
+		return errutil.PathPermissionDenied("removeall", path, nil)
 	}
 
 	// Get the node
@@ -367,18 +355,14 @@ func (fs *MemoryFS) RemoveAll(ctx context.Context, path string) error {
 		return nil // Nothing to remove
 	}
 
-	// Recursively remove children if directory
+	// Recursively remove children if directory (lock is already held)
 	if node.isDir {
 		for name, child := range node.children {
 			childPath := filepath.Join(path, name)
 			if child.isDir {
-				// Need to unlock/relock for recursive call
-				fs.mu.Unlock()
-				if err := fs.RemoveAll(ctx, childPath); err != nil {
-					fs.mu.Lock()
+				if err := fs.removeAllLocked(ctx, childPath); err != nil {
 					return err
 				}
-				fs.mu.Lock()
 			} else {
 				delete(fs.nodes, childPath)
 			}
@@ -401,7 +385,7 @@ func (fs *MemoryFS) Rename(ctx context.Context, oldpath, newpath string) error {
 	defer fs.mu.Unlock()
 
 	if fs.closed {
-		return sandbox.NewError(sandbox.ErrClosed, "rename", oldpath, "sandbox is closed", nil)
+		return errutil.SandboxClosed("rename")
 	}
 
 	oldpath, err := fs.normalizePath(oldpath)
@@ -415,36 +399,36 @@ func (fs *MemoryFS) Rename(ctx context.Context, oldpath, newpath string) error {
 	}
 
 	if oldpath == fs.root {
-		return sandbox.NewError(sandbox.ErrPermission, "rename", oldpath, "cannot rename root directory", nil)
+		return errutil.PathPermissionDenied("rename", oldpath, nil)
 	}
 
 	// Get the node
 	node, ok := fs.nodes[oldpath]
 	if !ok {
-		return sandbox.NewError(sandbox.ErrNotFound, "rename", oldpath, "no such file or directory", nil)
+		return errutil.PathNotFound("rename", oldpath, nil)
 	}
 
 	// Get parents
 	oldDir := filepath.Dir(oldpath)
 	oldParent, ok := fs.nodes[oldDir]
 	if !ok {
-		return sandbox.NewError(sandbox.ErrNotFound, "rename", oldpath, "parent directory not found", nil)
+		return errutil.PathNotFound("rename", oldpath, nil)
 	}
 
 	newDir := filepath.Dir(newpath)
 	newParent, ok := fs.nodes[newDir]
 	if !ok {
-		return sandbox.NewError(sandbox.ErrNotFound, "rename", newpath, "target parent directory not found", nil)
+		return errutil.PathNotFound("rename", newpath, nil)
 	}
 
 	if !newParent.isDir {
-		return sandbox.NewError(sandbox.ErrInvalidPath, "rename", newpath, "target parent is not a directory", nil)
+		return errutil.InvalidPath("rename", newpath, "target parent is not a directory", nil)
 	}
 
 	// If newpath exists, remove it (if empty directory)
 	if existing, ok := fs.nodes[newpath]; ok {
 		if existing.isDir && len(existing.children) > 0 {
-			return sandbox.NewError(sandbox.ErrExists, "rename", newpath, "target directory not empty", nil)
+			return errutil.PathAlreadyExists("rename", newpath, nil)
 		}
 		delete(newParent.children, filepath.Base(newpath))
 		delete(fs.nodes, newpath)
@@ -487,7 +471,7 @@ func (fs *MemoryFS) Stat(ctx context.Context, path string) (sandbox.FileInfo, er
 	defer fs.mu.RUnlock()
 
 	if fs.closed {
-		return sandbox.FileInfo{}, sandbox.NewError(sandbox.ErrClosed, "stat", path, "sandbox is closed", nil)
+		return sandbox.FileInfo{}, errutil.SandboxClosed("stat")
 	}
 
 	node, err := fs.getNode(path)
@@ -510,7 +494,7 @@ func (fs *MemoryFS) ReadDir(ctx context.Context, path string) ([]sandbox.FileInf
 	defer fs.mu.RUnlock()
 
 	if fs.closed {
-		return nil, sandbox.NewError(sandbox.ErrClosed, "readdir", path, "sandbox is closed", nil)
+		return nil, errutil.SandboxClosed("readdir")
 	}
 
 	node, err := fs.getNode(path)
@@ -519,7 +503,7 @@ func (fs *MemoryFS) ReadDir(ctx context.Context, path string) ([]sandbox.FileInf
 	}
 
 	if !node.isDir {
-		return nil, sandbox.NewError(sandbox.ErrInvalidPath, "readdir", path, "not a directory", nil)
+		return nil, errutil.InvalidPath("readdir", path, "not a directory", nil)
 	}
 
 	var infos []sandbox.FileInfo
@@ -533,9 +517,9 @@ func (fs *MemoryFS) ReadDir(ctx context.Context, path string) ([]sandbox.FileInf
 		})
 	}
 
-	// Sort by name
-	sort.Slice(infos, func(i, j int) bool {
-		return infos[i].Name < infos[j].Name
+	// Sort by name using slices.SortFunc for better performance (Go 1.21+)
+	slices.SortFunc(infos, func(a, b sandbox.FileInfo) int {
+		return cmp.Compare(a.Name, b.Name)
 	})
 
 	return infos, nil
@@ -544,8 +528,7 @@ func (fs *MemoryFS) ReadDir(ctx context.Context, path string) ([]sandbox.FileInf
 // Execute runs a command in the sandbox.
 // MemoryFS does not support command execution.
 func (fs *MemoryFS) Execute(ctx context.Context, cmd sandbox.Command) (sandbox.ExecResult, error) {
-	return sandbox.ExecResult{}, sandbox.NewError(
-		sandbox.ErrExecFailed, "execute", "", "command execution not supported in memory sandbox", nil)
+	return sandbox.ExecResult{}, errutil.ExecFailed("execute", "command execution not supported in memory sandbox", nil)
 }
 
 // Close releases resources.
@@ -558,7 +541,18 @@ func (fs *MemoryFS) Close() error {
 	return nil
 }
 
-// dump returns a string representation of the filesystem (for debugging).
+// dump returns a string representation of the filesystem for debugging purposes.
+// The output shows the directory tree structure with file sizes.
+//
+// Example output:
+//
+//	/
+//	  dir1/
+//	  file1.txt (12 bytes)
+//	  file2.txt (0 bytes)
+//
+// This method is not part of the public API and is intended for internal
+// debugging and testing only.
 func (fs *MemoryFS) dump() string {
 	fs.mu.RLock()
 	defer fs.mu.RUnlock()
