@@ -40,19 +40,19 @@ import (
 // TOCTOU (time-of-check-time-of-use) attacks. If the final path component
 // doesn't exist, its parent directory is still validated for symlink safety.
 //
-// Returns the cleaned absolute path within the root, or an error with code
-// ErrPathEscape if the path would escape the root, or ErrInvalidPath for
-// other validation failures.
+// Returns the cleaned absolute path within the root, or an error with
+// HTTP status 400 (Bad Request) if the path would escape the root or
+// has invalid syntax.
 //
 // Example:
 //
 //	// Valid path - returns "/tmp/sandbox/subdir/file.txt"
 //	path, err := SecureJoin("/tmp/sandbox", "subdir/file.txt")
 //
-//	// Path traversal - returns error with code ErrPathEscape
+//	// Path traversal - returns error with status 400 (Bad Request)
 //	path, err := SecureJoin("/tmp/sandbox", "../../../etc/passwd")
 //
-//	// Symlink escape - returns error if symlink points outside root
+//	// Symlink escape - returns error with status 400 if symlink points outside root
 //	path, err := SecureJoin("/tmp/sandbox", "symlink-to-outside/file.txt")
 func SecureJoin(root, unsafePath string) (string, error) {
 	// Validate root exists and is absolute

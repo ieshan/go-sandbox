@@ -17,7 +17,7 @@ A reusable Go package for filesystem sandboxing with strict root directory contr
 - **Shell Wrapper**: Restricted shell for command execution with path argument validation
 - **Pluggable Drivers**: Local filesystem and in-memory implementations
 - **Race Condition Safety**: TOCTOU (time-of-check-time-of-use) attack prevention
-- **Zero External Dependencies**: Pure Go implementation
+- **Structured Errors**: HTTP status codes via github.com/c3p0-box/utils/erm
 
 ## Installation
 
@@ -194,22 +194,60 @@ type Sandbox interface {
 
 ### Error Handling
 
-All errors are of type `*sandbox.Error` with machine-readable codes:
+All errors are compatible with [github.com/c3p0-box/utils/erm](https://github.com/c3p0-box/utils) and include HTTP status codes for API responses:
 
 ```go
+import (
+    "net/http"
+    "github.com/c3p0-box/utils/erm"
+)
+
 data, err := fs.ReadFile(ctx, "../etc/passwd")
 if err != nil {
-    if sandboxErr, ok := err.(*sandbox.Error); ok {
-        switch sandboxErr.Code {
-        case sandbox.ErrPathEscape:
-            // Path traversal attempt detected
-        case sandbox.ErrNotFound:
-            // File not found
-        case sandbox.ErrPermission:
-            // Permission denied
-        }
+    status := erm.Status(err)
+    switch status {
+    case http.StatusBadRequest:
+        // Path traversal attempt detected or invalid path
+    case http.StatusNotFound:
+        // File or directory not found
+    case http.StatusForbidden:
+        // Permission denied
+    case http.StatusConflict:
+        // File or directory already exists
+    case http.StatusRequestTimeout:
+        // Command execution timed out
+    case http.StatusInternalServerError:
+        // Command execution failed
     }
 }
+```
+
+**Common HTTP Status Codes:**
+
+| Status | Meaning | When Returned |
+|--------|---------|---------------|
+| 400 | Bad Request | Invalid path syntax, path traversal attempts, sandbox closed |
+| 404 | Not Found | File or directory does not exist |
+| 403 | Forbidden | Permission denied, command blocked by security policy |
+| 409 | Conflict | File or directory already exists |
+| 408 | Request Timeout | Command execution exceeded timeout |
+| 500 | Internal Server Error | Command execution failed |
+
+**Error Details:**
+
+Errors include additional context via the erm package:
+
+```go
+// Get user-safe error message
+msg := erm.Message(err)
+
+// Check if error wraps a specific error
+if errors.Is(err, fs.ErrNotExist) {
+    // Handle not found
+}
+
+// Get full error details for logging
+log.Printf("Operation failed: %v (status: %d)", err, erm.Status(err))
 ```
 
 ## Testing

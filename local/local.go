@@ -367,7 +367,8 @@ func (lfs *LocalFS) Execute(ctx context.Context, cmd sandbox.Command) (sandbox.E
 }
 
 // Close releases resources associated with the sandbox.
-// After Close is called, all operations on the sandbox will fail with ErrClosed.
+// After Close is called, all operations on the sandbox will fail with an error
+// having HTTP status 400 (Bad Request).
 func (lfs *LocalFS) Close() error {
 	lfs.mu.Lock()
 	defer lfs.mu.Unlock()
