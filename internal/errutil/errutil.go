@@ -81,3 +81,10 @@ func CommandBlocked(op, cmd string) error {
 		WithParam("op", op).
 		WithParam("command", cmd)
 }
+
+// CommandForbidden creates a 403 error for commands not in the allowed list.
+func CommandForbidden(op, cmd string) error {
+	return erm.Forbidden("command not allowed", nil).
+		WithParam("op", op).
+		WithParam("command", cmd)
+}

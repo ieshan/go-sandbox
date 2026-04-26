@@ -108,3 +108,13 @@ func TestCommandBlocked(t *testing.T) {
 		t.Errorf("status = %d, want %d", erm.Status(err), http.StatusForbidden)
 	}
 }
+
+func TestCommandForbidden(t *testing.T) {
+	err := CommandForbidden("execute", "rm")
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if erm.Status(err) != http.StatusForbidden {
+		t.Errorf("status = %d, want %d", erm.Status(err), http.StatusForbidden)
+	}
+}

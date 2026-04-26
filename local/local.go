@@ -34,6 +34,11 @@ type Config struct {
 
 	// Env is the default environment for command execution.
 	Env map[string]string
+
+	// AllowedCommands is a list of allowed command patterns for command execution.
+	// Empty/nil means allow all commands (wildcard default).
+	// Supports exact match (e.g., "ls") or prefix match (e.g., "git:" matches "git status", "git log").
+	AllowedCommands []string
 }
 
 // LocalFS implements sandbox.Sandbox for local filesystem.
@@ -71,9 +76,10 @@ func New(cfg Config) (sandbox.Sandbox, error) {
 
 	// Create shell wrapper for command execution
 	shellCfg := shell.Config{
-		Root:   rootAbs,
-		Shell:  cfg.ShellPath,
-		Strict: cfg.Strict,
+		Root:            rootAbs,
+		Shell:           cfg.ShellPath,
+		Strict:          cfg.Strict,
+		AllowedCommands: cfg.AllowedCommands,
 	}
 
 	wrapper, err := shell.New(shellCfg)

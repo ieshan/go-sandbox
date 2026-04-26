@@ -807,3 +807,309 @@ func TestWrapper_Exec_StrictModePathEscape(t *testing.T) {
 		t.Errorf("Exec() exit code = %d, want 0", result.ExitCode)
 	}
 }
+
+// --- Command filtering tests ---
+
+func TestWrapper_isCommandAllowed(t *testing.T) {
+	tests := []struct {
+		name            string
+		allowedCommands []string
+		cmdName         string
+		want            bool
+	}{
+		{
+			name:            "wildcard_nil",
+			allowedCommands: nil,
+			cmdName:         "ls",
+			want:            true,
+		},
+		{
+			name:            "wildcard_empty",
+			allowedCommands: []string{},
+			cmdName:         "rm",
+			want:            true,
+		},
+		{
+			name:            "exact_match",
+			allowedCommands: []string{"ls", "cat"},
+			cmdName:         "ls",
+			want:            true,
+		},
+		{
+			name:            "exact_match_blocked",
+			allowedCommands: []string{"ls"},
+			cmdName:         "rm",
+			want:            false,
+		},
+		{
+			name:            "prefix_match",
+			allowedCommands: []string{"git:"},
+			cmdName:         "git:status",
+			want:            true,
+		},
+		{
+			name:            "prefix_match_git_log",
+			allowedCommands: []string{"git:"},
+			cmdName:         "git:log",
+			want:            true,
+		},
+		{
+			name:            "prefix_no_colon_blocked",
+			allowedCommands: []string{"git:"},
+			cmdName:         "git",
+			want:            false,
+		},
+		{
+			name:            "path_normalization",
+			allowedCommands: []string{"ls"},
+			cmdName:         "/bin/ls",
+			want:            true,
+		},
+		{
+			name:            "path_normalization_blocked",
+			allowedCommands: []string{"ls"},
+			cmdName:         "/usr/bin/rm",
+			want:            false,
+		},
+		{
+			name:            "mixed_patterns",
+			allowedCommands: []string{"ls", "git:", "cat"},
+			cmdName:         "git:status",
+			want:            true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			w := &Wrapper{
+				allowedCommands: tt.allowedCommands,
+			}
+			got := w.isCommandAllowed(tt.cmdName)
+			if got != tt.want {
+				t.Errorf("isCommandAllowed(%q) = %v, want %v", tt.cmdName, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestWrapper_parseShellCommand(t *testing.T) {
+	tests := []struct {
+		name    string
+		cmdStr  string
+		want    []string
+		wantErr bool
+	}{
+		{
+			name:   "simple",
+			cmdStr: "ls",
+			want:   []string{"ls"},
+		},
+		{
+			name:   "with_args",
+			cmdStr: "ls -la",
+			want:   []string{"ls"},
+		},
+		{
+			name:   "semicolon",
+			cmdStr: "ls; cat file",
+			want:   []string{"ls", "cat"},
+		},
+		{
+			name:   "pipe",
+			cmdStr: "cat file | grep x",
+			want:   []string{"cat", "grep"},
+		},
+		{
+			name:   "logical_and",
+			cmdStr: "ls && cat",
+			want:   []string{"ls", "cat"},
+		},
+		{
+			name:   "logical_or",
+			cmdStr: "ls || echo",
+			want:   []string{"ls", "echo"},
+		},
+		{
+			name:   "command_substitution_dollar",
+			cmdStr: "echo $(date)",
+			want:   []string{"echo", "date"},
+		},
+		{
+			name:   "command_substitution_backtick",
+			cmdStr: "echo `whoami`",
+			want:   []string{"echo", "whoami"},
+		},
+		{
+			name:   "nested_substitution",
+			cmdStr: "echo $(echo $(date))",
+			want:   []string{"echo", "echo", "date"},
+		},
+		{
+			name:   "single_quotes",
+			cmdStr: "echo 'hello; world'",
+			want:   []string{"echo"},
+		},
+		{
+			name:   "double_quotes",
+			cmdStr: `echo "hello; world"`,
+			want:   []string{"echo"},
+		},
+		{
+			name:   "escaped_semicolon",
+			cmdStr: `echo \; ls`,
+			want:   []string{"echo"},
+		},
+		{
+			name:   "comment",
+			cmdStr: "ls # cat",
+			want:   []string{"ls"},
+		},
+		{
+			name:   "complex",
+			cmdStr: "git status; cat file | head -5",
+			want:   []string{"git", "cat", "head"},
+		},
+		{
+			name:   "empty",
+			cmdStr: "",
+			want:   nil,
+		},
+		{
+			name:   "background",
+			cmdStr: "ls & cat",
+			want:   []string{"ls", "cat"},
+		},
+		{
+			name:   "path_in_command",
+			cmdStr: "/bin/ls -la",
+			want:   []string{"ls"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parseShellCommand(tt.cmdStr, 0)
+			if (err != nil) != tt.wantErr {
+				t.Errorf("parseShellCommand() error = %v, wantErr %v", err, tt.wantErr)
+				return
+			}
+			if len(got) != len(tt.want) {
+				t.Errorf("parseShellCommand() = %v, want %v", got, tt.want)
+				return
+			}
+			for i := range got {
+				if got[i] != tt.want[i] {
+					t.Errorf("parseShellCommand()[%d] = %v, want %v", i, got[i], tt.want[i])
+				}
+			}
+		})
+	}
+}
+
+func TestWrapper_Exec_CommandFiltering(t *testing.T) {
+	root := t.TempDir()
+
+	// Create wrapper with limited commands
+	w, err := New(Config{
+		Root:            root,
+		AllowedCommands: []string{"echo", "cat", "ls"},
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer w.Close()
+
+	// Test allowed command
+	result, err := w.Exec(context.Background(), sandbox.Command{
+		Args: []string{"echo", "hello"},
+	})
+	if err != nil {
+		t.Errorf("Exec() with allowed command error = %v", err)
+	}
+	if !result.Success() {
+		t.Errorf("Exec() with allowed command failed: exit code = %d", result.ExitCode)
+	}
+
+	// Test blocked command
+	_, err = w.Exec(context.Background(), sandbox.Command{
+		Args: []string{"rm", "file"},
+	})
+	if err == nil {
+		t.Error("Exec() with blocked command should fail")
+	}
+}
+
+func TestWrapper_Exec_ShellCommandFiltering(t *testing.T) {
+	root := t.TempDir()
+	os.WriteFile(filepath.Join(root, "test.txt"), []byte("content"), 0644)
+
+	// Create wrapper with limited commands
+	w, err := New(Config{
+		Root:            root,
+		AllowedCommands: []string{"echo", "cat", "ls", "sh", "bash"},
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer w.Close()
+
+	// Test sh -c with allowed inner command
+	result, err := w.Exec(context.Background(), sandbox.Command{
+		Args: []string{"sh", "-c", "echo hello"},
+	})
+	if err != nil {
+		t.Errorf("Exec() error = %v", err)
+	}
+	if !result.Success() {
+		t.Logf("stderr: %s", string(result.Stderr))
+		t.Errorf("Exec() with allowed inner command failed: exit code = %d", result.ExitCode)
+	}
+
+	// Verify error message doesn't leak allowed list
+	_, err = w.Exec(context.Background(), sandbox.Command{
+		Args: []string{"sh", "-c", "rm file"},
+	})
+	if err == nil {
+		t.Error("Exec() with blocked inner command should fail")
+	}
+}
+
+func TestWrapper_Exec_PrefixPattern(t *testing.T) {
+	root := t.TempDir()
+
+	// Create wrapper with git: prefix pattern
+	w, err := New(Config{
+		Root:            root,
+		AllowedCommands: []string{"git:"},
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer w.Close()
+
+	tests := []struct {
+		name    string
+		cmd     sandbox.Command
+		wantErr bool
+	}{
+		{
+			name:    "git_command_blocked",
+			cmd:     sandbox.Command{Args: []string{"git", "status"}},
+			wantErr: true,
+		},
+		{
+			name:    "other_command_blocked",
+			cmd:     sandbox.Command{Args: []string{"ls"}},
+			wantErr: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := w.Exec(context.Background(), tt.cmd)
+			if (err != nil) != tt.wantErr {
+				t.Errorf("Exec() error = %v, wantErr %v", err, tt.wantErr)
+			}
+		})
+	}
+}

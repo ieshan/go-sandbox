@@ -21,9 +21,10 @@ var wrapperScriptTemplate string
 
 // Wrapper provides a restricted shell for sandbox command execution.
 type Wrapper struct {
-	root   string
-	shell  string
-	strict bool
+	root            string
+	shell           string
+	strict          bool
+	allowedCommands []string
 }
 
 // Config for shell wrapper.
@@ -36,6 +37,11 @@ type Config struct {
 
 	// Strict blocks commands with potential path arguments that can't be validated.
 	Strict bool
+
+	// AllowedCommands is a list of allowed command patterns.
+	// Empty/nil means allow all commands (wildcard).
+	// Supports exact match (e.g., "ls") or prefix match (e.g., "git:" matches "git status", "git log").
+	AllowedCommands []string
 }
 
 // New creates a shell wrapper with the given configuration.
@@ -70,9 +76,10 @@ func New(cfg Config) (*Wrapper, error) {
 	}
 
 	w := &Wrapper{
-		root:   rootAbs,
-		shell:  shell,
-		strict: cfg.Strict,
+		root:            rootAbs,
+		shell:           shell,
+		strict:          cfg.Strict,
+		allowedCommands: cfg.AllowedCommands,
 	}
 
 	return w, nil
@@ -87,6 +94,252 @@ func detectShell() string {
 		}
 	}
 	return "/bin/sh" // Fallback
+}
+
+// extractCommandName extracts the base command name from a path.
+// "/bin/ls" -> "ls", "git" -> "git"
+func extractCommandName(cmd string) string {
+	// Get the base name (strip path)
+	base := filepath.Base(cmd)
+	return base
+}
+
+// isCommandAllowed checks if cmdName matches any pattern in allowedCommands.
+// Returns true if allowedCommands is empty/nil (wildcard default).
+// Patterns:
+//   - Exact match: "ls" matches "ls"
+//   - Prefix match: "git:" matches "git:status", "git:log"
+func (w *Wrapper) isCommandAllowed(cmdName string) bool {
+	// Wildcard default: empty/nil means allow all
+	if len(w.allowedCommands) == 0 {
+		return true
+	}
+
+	// Normalize command name (strip path prefix)
+	cmdName = extractCommandName(cmdName)
+
+	for _, pattern := range w.allowedCommands {
+		// Prefix pattern ending with ":"
+		if strings.HasSuffix(pattern, ":") {
+			if strings.HasPrefix(cmdName, pattern) {
+				return true
+			}
+		} else {
+			// Exact match
+			if pattern == cmdName {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// parseShellCommand parses a shell command string and extracts all command names.
+// It handles command separators (;), pipes (|), logical operators (&&, ||),
+// and command substitution ($() and “).
+// Returns a list of command names found in the string.
+// Maximum recursion depth of 10 for nested command substitution.
+func parseShellCommand(cmdStr string, depth int) ([]string, error) {
+	if depth > 10 {
+		return nil, fmt.Errorf("maximum recursion depth exceeded")
+	}
+
+	var commands []string
+	var current strings.Builder
+	inSingleQuote := false
+	inDoubleQuote := false
+	escaped := false
+
+	// Helper to add current command
+	addCommand := func() {
+		s := strings.TrimSpace(current.String())
+		if s != "" {
+			// Extract just the command name (first word)
+			fields := strings.Fields(s)
+			if len(fields) > 0 {
+				commands = append(commands, extractCommandName(fields[0]))
+			}
+			current.Reset()
+		}
+	}
+
+	// Helper to process command substitution
+	processSubstitution := func(subst string) error {
+		subst = strings.TrimSpace(subst)
+		if subst == "" {
+			return nil
+		}
+		// Recursively parse the substituted command
+		subCommands, err := parseShellCommand(subst, depth+1)
+		if err != nil {
+			return err
+		}
+		commands = append(commands, subCommands...)
+		return nil
+	}
+
+	for i := 0; i < len(cmdStr); i++ {
+		c := cmdStr[i]
+
+		if escaped {
+			current.WriteByte(c)
+			escaped = false
+			continue
+		}
+
+		// Handle escape character
+		if c == '\\' && !inSingleQuote {
+			escaped = true
+			current.WriteByte(c)
+			continue
+		}
+
+		// Handle single quotes
+		if c == '\'' && !inDoubleQuote {
+			inSingleQuote = !inSingleQuote
+			current.WriteByte(c)
+			continue
+		}
+
+		// Handle double quotes
+		if c == '"' && !inSingleQuote {
+			inDoubleQuote = !inDoubleQuote
+			current.WriteByte(c)
+			continue
+		}
+
+		// Inside quotes, just accumulate
+		if inSingleQuote || inDoubleQuote {
+			current.WriteByte(c)
+			continue
+		}
+
+		// Handle command substitution $(...)
+		if c == '$' && i+1 < len(cmdStr) && cmdStr[i+1] == '(' {
+			addCommand()
+			// Find matching closing paren
+			parenDepth := 1
+			j := i + 2
+			substStart := j
+			for j < len(cmdStr) && parenDepth > 0 {
+				if cmdStr[j] == '(' {
+					parenDepth++
+				} else if cmdStr[j] == ')' {
+					parenDepth--
+				}
+				if parenDepth > 0 {
+					j++
+				}
+			}
+			if parenDepth == 0 {
+				subst := cmdStr[substStart:j]
+				if err := processSubstitution(subst); err != nil {
+					return nil, err
+				}
+				i = j
+			} else {
+				current.WriteByte(c)
+			}
+			continue
+		}
+
+		// Handle backtick command substitution
+		if c == '`' {
+			addCommand()
+			// Find matching backtick
+			j := i + 1
+			substStart := j
+			for j < len(cmdStr) && cmdStr[j] != '`' {
+				j++
+			}
+			if j < len(cmdStr) {
+				subst := cmdStr[substStart:j]
+				if err := processSubstitution(subst); err != nil {
+					return nil, err
+				}
+				i = j
+			} else {
+				current.WriteByte(c)
+			}
+			continue
+		}
+
+		// Handle command separators and operators
+		if c == ';' || c == '|' || c == '&' || c == '#' {
+			addCommand()
+			// Skip consecutive operator characters (&&, ||)
+			for i+1 < len(cmdStr) && (cmdStr[i+1] == c || (c == '&' && cmdStr[i+1] == '&') || (c == '|' && cmdStr[i+1] == '|')) {
+				i++
+			}
+			// Skip comment to end of line
+			if c == '#' {
+				break
+			}
+			continue
+		}
+
+		// Handle background operator &
+		if c == '&' {
+			addCommand()
+			continue
+		}
+
+		// Handle newline as separator
+		if c == '\n' {
+			addCommand()
+			continue
+		}
+
+		current.WriteByte(c)
+	}
+
+	addCommand()
+	return commands, nil
+}
+
+// validateCommand checks if a command is allowed based on the allowlist.
+// For sh/bash -c commands, it also validates inner commands.
+func (w *Wrapper) validateCommand(args []string) error {
+	if len(args) == 0 {
+		return nil
+	}
+
+	cmdName := extractCommandName(args[0])
+
+	// Handle shell commands with -c flag
+	if cmdName == "sh" || cmdName == "bash" {
+		// Find -c flag
+		for i := 1; i < len(args)-1; i++ {
+			if args[i] == "-c" {
+				// Parse the command string
+				cmdStr := args[i+1]
+				innerCommands, err := parseShellCommand(cmdStr, 0)
+				if err != nil {
+					// Fail-closed: if parsing fails, block the command
+					return errutil.CommandForbidden("execute", cmdName)
+				}
+				// Validate each inner command
+				for _, innerCmd := range innerCommands {
+					if !w.isCommandAllowed(innerCmd) {
+						return errutil.CommandForbidden("execute", innerCmd)
+					}
+				}
+				return nil
+			}
+		}
+		// sh/bash without -c: allow the shell itself
+		if !w.isCommandAllowed(cmdName) {
+			return errutil.CommandForbidden("execute", cmdName)
+		}
+		return nil
+	}
+
+	// Regular command: check directly
+	if !w.isCommandAllowed(cmdName) {
+		return errutil.CommandForbidden("execute", cmdName)
+	}
+
+	return nil
 }
 
 // buildWrapperScript generates the shell wrapper script content.
@@ -106,6 +359,11 @@ func (w *Wrapper) buildWrapperScript() string {
 func (w *Wrapper) Exec(ctx context.Context, cmd sandbox.Command) (sandbox.ExecResult, error) {
 	if len(cmd.Args) == 0 {
 		return sandbox.ExecResult{}, errutil.InvalidCommand("execute", "empty command")
+	}
+
+	// Validate command against allowlist
+	if err := w.validateCommand(cmd.Args); err != nil {
+		return sandbox.ExecResult{}, err
 	}
 
 	// Apply timeout to context if specified

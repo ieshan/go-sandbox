@@ -659,3 +659,209 @@ func TestLocalFS_PermissionDenied(t *testing.T) {
 		t.Logf("ReadFile on 0000 file: %v", err)
 	}
 }
+
+// --- Command filtering integration tests ---
+
+func TestLocalFS_Execute_AllowedCommands(t *testing.T) {
+	tempDir := t.TempDir()
+
+	// Create sandbox with limited commands
+	fs, err := New(Config{
+		RootDir:         tempDir,
+		AllowedCommands: []string{"echo", "cat", "ls"},
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer fs.Close()
+
+	ctx := context.Background()
+
+	tests := []struct {
+		name    string
+		cmd     sandbox.Command
+		wantErr bool
+		status  int
+	}{
+		{
+			name:    "allowed_echo",
+			cmd:     sandbox.Command{Args: []string{"echo", "hello"}},
+			wantErr: false,
+		},
+		{
+			name:    "allowed_cat",
+			cmd:     sandbox.Command{Args: []string{"cat", "/dev/null"}},
+			wantErr: false,
+		},
+		{
+			name:    "blocked_rm",
+			cmd:     sandbox.Command{Args: []string{"rm", "file.txt"}},
+			wantErr: true,
+			status:  http.StatusForbidden,
+		},
+		{
+			name:    "blocked_sh_with_inner",
+			cmd:     sandbox.Command{Args: []string{"sh", "-c", "rm file.txt"}},
+			wantErr: true,
+			status:  http.StatusForbidden,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := fs.Execute(ctx, tt.cmd)
+			if (err != nil) != tt.wantErr {
+				t.Errorf("Execute() error = %v, wantErr %v", err, tt.wantErr)
+				return
+			}
+			if err != nil {
+				status := erm.Status(err)
+				if status != tt.status {
+					t.Errorf("error status = %d, want %d", status, tt.status)
+				}
+			}
+		})
+	}
+}
+
+func TestLocalFS_Execute_WildcardDefault(t *testing.T) {
+	fs, tempDir, cleanup := setupTestSandbox(t)
+	defer cleanup()
+
+	ctx := context.Background()
+
+	// Create a test file
+	testFile := filepath.Join(tempDir, "test.txt")
+	os.WriteFile(testFile, []byte("test content"), 0644)
+
+	// Verify any command can execute with wildcard default (no AllowedCommands set)
+	commands := []sandbox.Command{
+		{Args: []string{"echo", "hello"}},
+		{Args: []string{"cat", "test.txt"}},
+		{Args: []string{"pwd"}},
+	}
+
+	for _, cmd := range commands {
+		result, err := fs.Execute(ctx, cmd)
+		if err != nil {
+			t.Errorf("Execute(%v) error = %v", cmd.Args, err)
+		}
+		if !result.Success() {
+			t.Errorf("Execute(%v) exit code = %d, stderr: %s", cmd.Args, result.ExitCode, string(result.Stderr))
+		}
+	}
+}
+
+func TestLocalFS_Execute_ShellInnerCommandValidation(t *testing.T) {
+	tempDir := t.TempDir()
+	os.WriteFile(filepath.Join(tempDir, "test.txt"), []byte("content"), 0644)
+
+	// Create sandbox with limited commands including sh
+	fs, err := New(Config{
+		RootDir:         tempDir,
+		AllowedCommands: []string{"echo", "cat", "sh"},
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer fs.Close()
+
+	ctx := context.Background()
+
+	// Test sh -c with allowed inner command (echo)
+	result, err := fs.Execute(ctx, sandbox.Command{
+		Args: []string{"sh", "-c", "echo hello"},
+	})
+	if err != nil {
+		t.Errorf("Execute() error = %v", err)
+	}
+	if !result.Success() {
+		t.Errorf("Execute() with allowed inner command failed: exit code = %d", result.ExitCode)
+	}
+
+	// Test sh -c with blocked inner command (rm)
+	_, err = fs.Execute(ctx, sandbox.Command{
+		Args: []string{"sh", "-c", "rm test.txt"},
+	})
+	if err == nil {
+		t.Error("Execute() with blocked inner command should fail")
+	} else {
+		status := erm.Status(err)
+		if status != http.StatusForbidden {
+			t.Errorf("error status = %d, want %d", status, http.StatusForbidden)
+		}
+	}
+
+	// Test sh -c with multiple commands, one blocked
+	_, err = fs.Execute(ctx, sandbox.Command{
+		Args: []string{"sh", "-c", "echo hello; rm test.txt"},
+	})
+	if err == nil {
+		t.Error("Execute() with blocked command in chain should fail")
+	}
+}
+
+func TestLocalFS_Execute_PipeWithCommandFiltering(t *testing.T) {
+	tempDir := t.TempDir()
+	os.WriteFile(filepath.Join(tempDir, "data.txt"), []byte("line1\nline2\n"), 0644)
+
+	// Create sandbox with cat and grep allowed
+	fs, err := New(Config{
+		RootDir:         tempDir,
+		AllowedCommands: []string{"cat", "grep", "sh"},
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer fs.Close()
+
+	ctx := context.Background()
+
+	// Test pipe with allowed commands
+	result, err := fs.Execute(ctx, sandbox.Command{
+		Args: []string{"sh", "-c", "cat data.txt | grep line1"},
+	})
+	if err != nil {
+		t.Errorf("Execute() error = %v", err)
+	}
+	if !result.Success() {
+		t.Logf("stderr: %s", string(result.Stderr))
+		t.Errorf("Execute() with pipe failed: exit code = %d", result.ExitCode)
+	}
+}
+
+func TestLocalFS_Execute_CommandSubstitutionFiltering(t *testing.T) {
+	tempDir := t.TempDir()
+
+	// Create sandbox with echo and date allowed, but not ls
+	fs, err := New(Config{
+		RootDir:         tempDir,
+		AllowedCommands: []string{"echo", "date", "sh"},
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer fs.Close()
+
+	ctx := context.Background()
+
+	// Test command substitution with allowed inner command
+	result, err := fs.Execute(ctx, sandbox.Command{
+		Args: []string{"sh", "-c", "echo $(date)"},
+	})
+	if err != nil {
+		t.Errorf("Execute() error = %v", err)
+	}
+	if !result.Success() {
+		t.Logf("stderr: %s", string(result.Stderr))
+		t.Errorf("Execute() with command substitution failed: exit code = %d", result.ExitCode)
+	}
+
+	// Test command substitution with blocked inner command
+	_, err = fs.Execute(ctx, sandbox.Command{
+		Args: []string{"sh", "-c", "echo $(ls)"},
+	})
+	if err == nil {
+		t.Error("Execute() with blocked command in substitution should fail")
+	}
+}
